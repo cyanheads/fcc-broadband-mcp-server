@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-11-28
+
+Search providers by county and market, read national upload tiers, and discover FCC availability and challenge manifests by filing date.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-21 · ⚠️ Breaking
 
 Historical Area Tables and provider filing identities
