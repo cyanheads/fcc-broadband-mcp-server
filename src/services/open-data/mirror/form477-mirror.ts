@@ -261,7 +261,7 @@ export class Form477Mirror {
     if (options.urbanRuralFilter && options.urbanRuralFilter !== 'all') {
       filters.push({ column: 'urban_rural', op: 'eq', value: options.urbanRuralFilter });
     }
-    if (prefix) {
+    if (stateScoped) {
       // `id LIKE '<prefix>%'` rewritten as a [gte, lt) range over the
       // zero-padded fixed-width GEOID so it stays within the query op set.
       filters.push({ column: 'id', op: 'gte', value: prefix });

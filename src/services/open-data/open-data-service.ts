@@ -22,6 +22,7 @@ import {
   LATEST_AREA_FILING_DATE,
 } from './area-filing-periods.js';
 import { Form477Mirror, type MirroredDeploymentRow } from './mirror/form477-mirror.js';
+import { typeEmbedsState } from './mirror/state-fips.js';
 import { MAX_PROVIDER_SEARCH_ROWS, MAX_SCAN_ROWS } from './mirror/stores.js';
 import {
   type AreaScanResult,
@@ -724,7 +725,7 @@ export class OpenDataService {
         conditions.push(`urban_rural='${options.urbanRuralFilter}'`);
       }
 
-      if (options.stateFipsPrefix) {
+      if (options.stateFipsPrefix && typeEmbedsState(options.geographyType)) {
         conditions.push(`id LIKE '${options.stateFipsPrefix}%'`);
       }
 

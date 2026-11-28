@@ -603,4 +603,143 @@ describe('findUnderservedTool', () => {
       expect(JSON.stringify(result.structuredContent)).not.toContain('Scan row ceiling');
     });
   });
+
+  describe('CBSA state filtering (#51)', () => {
+    const CBSA_STATS = [
+      {
+        id: '27140',
+        noCoverage: 40000,
+        oneProvider: 5000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 46500,
+      },
+      {
+        id: '32820',
+        noCoverage: 35000,
+        oneProvider: 4000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 40500,
+      },
+      {
+        id: '28940',
+        noCoverage: 50000,
+        oneProvider: 4000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 55500,
+      },
+      {
+        id: '28140',
+        noCoverage: 45000,
+        oneProvider: 4000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 50500,
+      },
+      {
+        id: '42660',
+        noCoverage: 30000,
+        oneProvider: 3000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 34500,
+      },
+      {
+        id: '44060',
+        noCoverage: 20000,
+        oneProvider: 2000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 23500,
+      },
+      {
+        id: '38900',
+        noCoverage: 15000,
+        oneProvider: 2000,
+        twoProviders: 1000,
+        threeOrMore: 500,
+        total: 18500,
+      },
+      {
+        id: '37770',
+        noCoverage: 10000,
+        oneProvider: 1000,
+        twoProviders: 500,
+        threeOrMore: 100,
+        total: 11600,
+      },
+    ];
+
+    const CBSA_NAMES = new Map<string, string>([
+      ['27140', 'Jackson, MS'],
+      ['32820', 'Memphis, TN-MS-AR'],
+      ['28940', 'Knoxville, TN'],
+      ['28140', 'Kansas City, MO-KS'],
+      ['42660', 'Seattle-Tacoma-Bellevue, WA'],
+      ['44060', 'Spokane-Spokane Valley, WA'],
+      ['38900', 'Portland-Vancouver-Hillsboro, OR-WA'],
+    ]);
+
+    it('filters MS CBSAs by state-suffix token, excluding Knoxville/Kansas City and disclosing out-of-state portions and unresolved 37770', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(scan(CBSA_STATS));
+      mockGetGeographyNames.mockResolvedValue(CBSA_NAMES);
+
+      const result = await runToolContract(findUnderservedTool, {
+        state: 'MS',
+        geography_type: 'cbsa',
+        limit: 10,
+      });
+
+      expect(mockGetAreaStatsByType).toHaveBeenCalledWith(
+        expect.not.objectContaining({ stateFipsPrefix: expect.anything() }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalFound: 2,
+        areas: [
+          { id: '27140', name: 'Jackson, MS', rank: 1 },
+          { id: '32820', name: 'Memphis, TN-MS-AR', rank: 2 },
+        ],
+      });
+      const serialized = JSON.stringify(result.structuredContent);
+      expect(serialized).toContain('as a whole, including any out-of-state portions');
+      expect(serialized).toContain('37770');
+      expect(serialized).toContain('state membership could not be verified');
+    });
+
+    it('matches WA CBSAs including multi-state Portland, OR-WA', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(scan(CBSA_STATS));
+      mockGetGeographyNames.mockResolvedValue(CBSA_NAMES);
+
+      const result = await runToolContract(findUnderservedTool, {
+        state: 'WA',
+        geography_type: 'cbsa',
+        limit: 10,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        totalFound: 3,
+        areas: [
+          { id: '42660', name: 'Seattle-Tacoma-Bellevue, WA', rank: 1 },
+          { id: '44060', name: 'Spokane-Spokane Valley, WA', rank: 2 },
+          { id: '38900', name: 'Portland-Vancouver-Hillsboro, OR-WA', rank: 3 },
+        ],
+      });
+    });
+
+    it('preserves geography lookup errors when filtering CBSAs by state', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(scan(CBSA_STATS));
+      mockGetGeographyNames.mockRejectedValue(new Error('Lookup failed'));
+
+      const result = await runToolContract(findUnderservedTool, {
+        state: 'MS',
+        geography_type: 'cbsa',
+        limit: 10,
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).toContain('Lookup failed');
+    });
+  });
 });

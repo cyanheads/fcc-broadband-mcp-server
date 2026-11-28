@@ -15,8 +15,16 @@ import {
   AREA_TECH_DESCRIPTION,
   AREA_TECH_FILTERS,
 } from '@/services/open-data/area-filters.js';
-import { STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
+import { STATE_ABBR_TO_FIPS, typeEmbedsState } from '@/services/open-data/mirror/state-fips.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
+
+/** Match a 2-letter state token in the FCC CBSA title's comma-separated state suffix (e.g. "Memphis, TN-MS-AR"). */
+function cbsaMatchesState(title: string, state: string): boolean {
+  const comma = title.lastIndexOf(',');
+  if (comma === -1) return false;
+  const suffix = title.slice(comma + 1).toUpperCase();
+  return suffix.split(/[^A-Z]+/).includes(state);
+}
 
 export const findUnderservedTool = tool('fcc_find_underserved', {
   title: 'Find Underserved Areas',
@@ -230,6 +238,7 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
     };
     // The scan reads every matching row it can; the caller-facing `limit` trims
     // the ranked list afterwards and never bounds the data the ranking sees.
+    const embedState = typeEmbedsState(input.geography_type);
     const scan = await service.getAreaStatsByType(
       {
         asOfDate: input.as_of_date,
@@ -237,12 +246,33 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
         techFilter: input.tech_filter,
         speedDown: input.speed_down,
         urbanRuralFilter: input.urban_rural_filter,
-        ...(stateFipsPrefix !== undefined ? { stateFipsPrefix } : {}),
+        ...(stateFipsPrefix !== undefined && embedState ? { stateFipsPrefix } : {}),
       },
       requestCtx,
     );
 
-    const filtered = scan.stats.filter((s) => s.noCoverage >= input.min_unserved_pop);
+    let filtered = scan.stats.filter((s) => s.noCoverage >= input.min_unserved_pop);
+    let preResolvedNames: Map<string, string> | undefined;
+    const unresolvedCbsaIds: string[] = [];
+
+    if (input.state && input.geography_type === 'cbsa' && filtered.length > 0) {
+      // Preserve lookup errors rather than returning an unverified CBSA ranking.
+      preResolvedNames = await service.getGeographyNames(
+        'cbsa',
+        filtered.map((s) => s.id),
+        requestCtx,
+        input.as_of_date,
+      );
+      const state = input.state;
+      filtered = filtered.filter((s) => {
+        const title = preResolvedNames?.get(s.id);
+        if (!title) {
+          unresolvedCbsaIds.push(s.id);
+          return false;
+        }
+        return cbsaMatchesState(title, state);
+      });
+    }
 
     // Sort by unserved population descending
     filtered.sort((a, b) => b.noCoverage - a.noCoverage || a.id.localeCompare(b.id));
@@ -290,6 +320,20 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
         `${fullyCovered} of the ${limited.length} returned areas have no unserved population at ${input.speed_down} Mbps — they are fully covered and rank only because min_unserved_pop is 0. Set min_unserved_pop to 1 to drop them, or raise speed_down to find gaps at a higher threshold.`,
       );
     }
+    if (input.state && input.geography_type === 'cbsa') {
+      if (limited.length > 0) {
+        notices.push(
+          'The FCC Area Table counts each CBSA as a whole, including any out-of-state portions.',
+        );
+      }
+      if (unresolvedCbsaIds.length > 0) {
+        const sample = unresolvedCbsaIds.slice(0, 5).join(', ');
+        const suffix = unresolvedCbsaIds.length > 5 ? ', …' : '';
+        notices.push(
+          `${unresolvedCbsaIds.length} CBSA ${unresolvedCbsaIds.length === 1 ? 'area' : 'areas'} (${sample}${suffix}) had no name in the ${input.as_of_date.slice(0, 4)} FCC lookup, so state membership could not be verified.`,
+        );
+      }
+    }
     if (limited.length === 0 && totalFound > 0) {
       notices.push(
         `This page is exhausted at offset=${input.offset}; ${totalFound} areas matched the filters.`,
@@ -319,19 +363,21 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
       };
     }
 
-    /** Resolve names only after ranking and limiting; unavailable names may be omitted, but caller cancellation ends the call. */
-    const names = await service
-      .getGeographyNames(
-        input.geography_type,
-        limited.map((s) => s.id),
-        requestCtx,
-        input.as_of_date,
-      )
-      .catch((error: unknown) => {
-        if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
-          throw error;
-        return new Map<string, string>();
-      });
+    /** Resolve names only after ranking and limiting (unless already resolved for CBSA state filtering); unavailable names may be omitted, but caller cancellation ends the call. */
+    const names =
+      preResolvedNames ??
+      (await service
+        .getGeographyNames(
+          input.geography_type,
+          limited.map((s) => s.id),
+          requestCtx,
+          input.as_of_date,
+        )
+        .catch((error: unknown) => {
+          if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
+            throw error;
+          return new Map<string, string>();
+        }));
 
     const areas = limited.map((s, i) => {
       const coveragePct = s.total > 0 ? ((s.total - s.noCoverage) / s.total) * 100 : 0;
