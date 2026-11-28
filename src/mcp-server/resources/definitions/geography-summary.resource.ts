@@ -5,6 +5,8 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
+import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
 
@@ -23,7 +25,7 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
     id: z
       .string()
       .describe(
-        'FIPS GEOID, validated against the digit count its type expects. State: 2-digit (e.g., "06"). County: 5-digit (e.g., "06037"). Congressional district: 4-digit (e.g., "0601"). CBSA: 5-digit (e.g., "31080"). Place: 7-digit (e.g., "0644000"). Nation: "0". Tribal: BIA area ID.',
+        'GEOID validated against the shape its type expects. State: 2 digits. County and CBSA: 5 digits. Congressional district: 4 digits. Place: 7 digits. Nation: "0". Tribal: four digits followed by uppercase R or T (e.g., "2430R"). Find IDs by name with fcc_search_geographies.',
       ),
   }),
   output: z.object({
@@ -60,6 +62,7 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
       )
       .describe('Segment breakdown.'),
     dataVintage: z.string().describe('Data vintage.'),
+    notice: z.string().optional().describe('Disclosures about the queried geography or its name.'),
   }),
 
   async handler(params, ctx) {
@@ -75,13 +78,15 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
       if (shapeError) {
         throw validationError(shapeError, {
           recovery: {
-            hint: 'Use the digit count the geography type expects: state=2, county=5, cd=4, cbsa=5, place=7.',
+            hint: 'Find a GEOID for this type by name with fcc_search_geographies.',
           },
         });
       }
     }
 
     const service = getOpenDataService();
+    const geographyId = params.type === 'nation' ? '0' : params.id;
+    const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
     const [segments, geoName] = await Promise.all([
       service.getAreaSegments(
         {
@@ -92,11 +97,12 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
         },
         ctx,
       ),
-      service.getGeographyName(params.type, params.id, ctx).catch((error: unknown) => {
-        if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
-          throw error;
-        return;
-      }),
+      readOptionalNames(
+        () => service.getGeographyName(params.type, geographyId, ctx),
+        [geographyId],
+        availability,
+        ctx.signal,
+      ),
     ]);
 
     /*
@@ -133,10 +139,21 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
     const unservedPct = totalPop > 0 ? (totalNoCoverage / totalPop) * 100 : 0;
     const competitivePct = totalPop > 0 ? ((totalTwo + totalThreePlus) / totalPop) * 100 : 0;
 
+    const notices = geographyNameNotices(
+      [geographyId],
+      new Map(geoName ? [[geographyId, geoName]] : []),
+      availability.unavailableIds,
+    );
+    if (params.type === 'nation' && params.id !== '0') {
+      notices.unshift(
+        `National coverage uses GEOID "0". The URI GEOID "${params.id}" was ignored.`,
+      );
+    }
     return {
+      ...(notices.length > 0 && { notice: notices.join(' ') }),
       geography: {
         type: params.type,
-        id: params.type === 'nation' ? '0' : params.id,
+        id: geographyId,
         ...(geoName && { name: geoName }),
       },
       population: {
@@ -156,7 +173,7 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
         noCoverage: seg.population.noCoverage,
         unservedPct: Math.round(seg.unservedPct * 10) / 10,
       })),
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: FORM477_SNAPSHOT_LABEL,
     };
   },
 });

@@ -6,13 +6,14 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { TECH_CODE_LABELS, TECH_CODES } from '@/services/open-data/types.js';
 
 export const searchAvailabilityTool = tool('fcc_search_availability', {
   title: 'Search Broadband Availability',
   description:
-    'Queries broadband providers and advertised speeds at a census block from FCC Form 477 data (as of June 2021). ' +
+    'Queries broadband providers and advertised consumer speeds at a census block from FCC Form 477 data (as of June 2021). Business-only filings report availability without business bandwidth. ' +
     'Answers "which ISPs serve this location and what speeds do they offer?" — the core tool for address-level broadband lookup. ' +
     'Requires a 15-digit census block FIPS code; use fcc_geocode_block to convert coordinates first. ' +
     'Data reflects ISP-reported availability at the block level, which may overstate actual coverage for some addresses.',
@@ -36,7 +37,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       .min(0)
       .optional()
       .describe(
-        'Minimum advertised download speed in Mbps to include in results. Omit to return all providers regardless of speed.',
+        'Minimum advertised consumer download speed in Mbps. Business-only filings have no reported consumer bandwidth. Omit to return all providers regardless of speed.',
       ),
     consumer: z
       .boolean()
@@ -74,8 +75,17 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
                 'FCC Form 477 technology code (e.g., "50" = fiber, "43" = cable DOCSIS 3.1, "60" = satellite).',
               ),
             techLabel: z.string().describe('Human-readable technology description.'),
-            maxDownloadMbps: z.number().describe('Maximum advertised download speed in Mbps.'),
-            maxUploadMbps: z.number().describe('Maximum advertised upload speed in Mbps.'),
+            maxDownloadMbps: z
+              .number()
+              .describe('FCC advertised consumer download bandwidth column in Mbps.'),
+            maxUploadMbps: z
+              .number()
+              .describe('FCC advertised consumer upload bandwidth column in Mbps.'),
+            speedBasis: z
+              .enum(['consumer', 'not_reported'])
+              .describe(
+                'Consumer bandwidth for consumer and dual-market filings; business-only filings supply no advertised business speed.',
+              ),
             consumer: z.boolean().describe('Whether this offering serves consumers.'),
             business: z.boolean().describe('Whether this offering serves businesses.'),
           })
@@ -105,13 +115,13 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
           .number()
           .optional()
           .describe(
-            'Minimum advertised download speed filter in Mbps. Absent when no speed filter was used.',
+            'Minimum advertised consumer download speed in Mbps. Absent when no speed filter was used.',
           ),
         consumerFilter: z
           .boolean()
           .optional()
           .describe(
-            'Consumer/business filter applied. true = consumer only, false = business only. Absent when both were returned.',
+            'Market filter applied. True selects filings serving consumers and false selects filings serving businesses. Dual-market filings qualify for either.',
           ),
       })
       .describe('Filters applied to this query.'),
@@ -130,10 +140,10 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
         if (filters.techFilter?.length)
           lines.push(`- **Tech filter:** ${filters.techFilter.join(', ')}`);
         if (filters.minSpeedDown !== undefined)
-          lines.push(`- **Min speed:** ${filters.minSpeedDown} Mbps down`);
+          lines.push(`- **Min speed:** ${filters.minSpeedDown} Mbps down (consumer bandwidth)`);
         if (filters.consumerFilter !== undefined)
           lines.push(
-            `- **Service type:** ${filters.consumerFilter ? 'Consumer only' : 'Business only'}`,
+            `- **Service type:** ${filters.consumerFilter ? 'Consumer' : 'Business'} service (includes dual-market filings)`,
           );
         return lines.length > 0
           ? `**Applied Filters:**\n${lines.join('\n')}`
@@ -178,7 +188,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       );
     }
 
-    const holdingCompanyNames = new Set(records.map((r) => r.holdingCompanyName));
+    const holdingCompanyNumbers = new Set(records.map((r) => r.hoconum));
 
     const providers = records.map((r) => ({
       providerId: r.providerId,
@@ -192,6 +202,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       techLabel: TECH_CODE_LABELS[r.techCode] ?? `Technology ${r.techCode}`,
       maxDownloadMbps: r.maxDownloadMbps,
       maxUploadMbps: r.maxUploadMbps,
+      speedBasis: r.consumer ? ('consumer' as const) : ('not_reported' as const),
       consumer: r.consumer,
       business: r.business,
     }));
@@ -199,7 +210,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
     ctx.log.info('fcc_search_availability succeeded', {
       blockFips: input.block_fips,
       recordCount: records.length,
-      distinctHolcos: holdingCompanyNames.size,
+      distinctHolcos: holdingCompanyNumbers.size,
     });
 
     const appliedFilters = {
@@ -217,8 +228,8 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
     return {
       blockFips: input.block_fips,
       providers,
-      totalProviders: holdingCompanyNames.size,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      totalProviders: holdingCompanyNumbers.size,
+      dataVintage: FORM477_SNAPSHOT_LABEL,
     };
   },
 
@@ -239,7 +250,11 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
         if (p.frn) lines.push(`**FRN:** ${escapeMarkdownInline(p.frn)}`);
         if (p.dbaName) lines.push(`**DBA:** ${escapeMarkdownInline(p.dbaName)}`);
         lines.push(`**Technology:** ${p.techLabel} (code: ${p.techCode})`);
-        lines.push(`**Speed:** ${p.maxDownloadMbps} Mbps down / ${p.maxUploadMbps} Mbps up`);
+        lines.push(
+          p.speedBasis === 'consumer'
+            ? `**Advertised consumer speed:** ${p.maxDownloadMbps} Mbps down / ${p.maxUploadMbps} Mbps up`
+            : `**Speed:** speed not reported (business-only offering). FCC consumer columns (Mbps): download ${p.maxDownloadMbps}, upload ${p.maxUploadMbps}.`,
+        );
         const serviceTypes = [p.consumer && 'Consumer', p.business && 'Business']
           .filter(Boolean)
           .join(', ');

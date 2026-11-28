@@ -8,6 +8,9 @@ import { z } from '@cyanheads/mcp-ts-core';
 /** The only Area Table vintage served by the local mirror. */
 export const LATEST_AREA_FILING_DATE = '2021-06-30';
 
+/** Vintage label shared by the latest Area Table and the fixed deployment and provider datasets. */
+export const FORM477_SNAPSHOT_LABEL = 'June 2021 (latest Form 477 snapshot served here)';
+
 /** Public Socrata Area Table IDs, newest filing first. June 2020 uses Status V2. */
 export const AREA_TABLE_BY_DATE = {
   [LATEST_AREA_FILING_DATE]: 'xvwq-qtaj',
@@ -38,11 +41,10 @@ export const vintageNoticeOutput = z
   .optional()
   .describe('Comparability caveat for dates before December 2020.');
 
-/** Keeps the existing June 2021 label and flags the December 2020 discontinuity. */
+/** Labels the selected snapshot and flags the December 2020 discontinuity. */
 export function areaVintage(asOfDate: AreaFilingDate) {
   return {
-    dataVintage:
-      asOfDate === LATEST_AREA_FILING_DATE ? 'June 2021 (last Form 477 filing period)' : asOfDate,
+    dataVintage: asOfDate === LATEST_AREA_FILING_DATE ? FORM477_SNAPSHOT_LABEL : asOfDate,
     ...(asOfDate < '2020-12-31' && {
       vintageNotice:
         'The Form 477 Area Table series has a discontinuity at December 2020. Differences across that boundary cannot be attributed to coverage change alone.',

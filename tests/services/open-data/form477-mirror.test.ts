@@ -21,6 +21,7 @@ import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
 import { Form477Mirror } from '@/services/open-data/mirror/form477-mirror.js';
+import { repairProviderAliases } from '@/services/open-data/mirror/provider-alias-repair.js';
 import {
   type Form477Stores,
   FULL_SCOPE,
@@ -207,6 +208,8 @@ async function seedMirror(dir: string): Promise<Form477Mirror> {
         d_6: '60',
         d_7: '50',
         d_8: '40',
+        u_4: '100',
+        u_5: '10',
       },
       {
         sid: 'ps-2',
@@ -251,6 +254,7 @@ async function seedMirror(dir: string): Promise<Form477Mirror> {
     [],
   );
 
+  await providerSummary.writeState({ status: 'complete', completedAt: '2026-01-01T00:00:00Z' });
   await geography.applyBatch(
     [
       { sid: 'geo-1', geoid: '11001', type: 'county', name: 'District of Columbia, DC' },
@@ -266,6 +270,7 @@ async function seedMirror(dir: string): Promise<Form477Mirror> {
   });
 
   await markCovered(deployment, stateScope('11'));
+  (await providerDim.raw()).exec('UPDATE provider_alias_repair SET complete = 1');
   return mirror;
 }
 
@@ -413,7 +418,11 @@ describe('deployment routing', () => {
     const first = { sid: 'row-1', provider_id: '76499', blockcode, techcode: '11' };
     const blank = { sid: 'row-2', provider_id: '76499', blockcode, techcode: '50' };
     await deployment.applyBatch([first, blank], []);
-    await markCovered(deployment, stateScope('11'));
+    const legacy = await deployment.raw();
+    legacy.exec(`CREATE TABLE mirror_coverage (
+      scope TEXT PRIMARY KEY NOT NULL,
+      completed_at TEXT NOT NULL
+    ); INSERT INTO mirror_coverage VALUES ('state:11', '2026-01-01T00:00:00Z');`);
     await deployment.close();
     const migrated = new Form477Mirror(legacyDir);
     try {
@@ -714,6 +723,54 @@ describe('area routing', () => {
     expect(scanTruncated).toBe(false);
   });
 
+  it('uses the same filing-year CBSA membership filter for live and full mirror rows', async () => {
+    const rows = [
+      { id: '27140', title: 'Jackson, MS', noCoverage: '11' },
+      { id: '32820', title: 'Memphis, TN-MS-AR', noCoverage: '12' },
+      { id: '28940', title: 'Knoxville, TN', noCoverage: '100' },
+      { id: '28140', title: 'Kansas City, MO-KS', noCoverage: '101' },
+      { id: '38900', title: 'Portland-Vancouver-Hillsboro, OR-WA', noCoverage: '13' },
+      { id: '42660', title: 'Seattle-Tacoma-Bellevue, WA', noCoverage: '14' },
+      { id: '44060', title: 'Spokane-Spokane Valley, WA', noCoverage: '15' },
+    ];
+    const areaRows = rows.map(({ id, noCoverage }) => ({
+      sid: `cbsa-${id}`,
+      type: 'cbsa',
+      id,
+      tech: 'acfow',
+      speed: '25',
+      urban_rural: 'R',
+      tribal_non: 'N',
+      has_0: noCoverage,
+      has_1: '200',
+      has_2: '0',
+      has_3more: '0',
+    }));
+    await mirror.stores.area.applyBatch(areaRows, []);
+
+    const filingYear = vi.fn((url: URL) => {
+      if (url.pathname.includes('v5vt-e7vw')) {
+        return liveJson(rows.map(({ id, title }) => ({ geoid: id, name: title })));
+      }
+      return liveJson(areaRows);
+    });
+    fetchMock.mockImplementation(async (input: string) => filingYear(new URL(input)));
+    const service = makeService(mirror);
+    const options = { geographyType: 'cbsa', techFilter: 'acfow', speedDown: '25' };
+    const live = await service.getAreaStatsByType({ ...options, cbsaState: 'MS' }, ctx);
+    expect(live.stats.map(({ id }) => id)).toEqual(['27140', '32820']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    fetchMock.mockClear();
+    const full = await service.getAreaStatsByType({ ...options, cbsaState: 'WA' }, ctx);
+    expect(full.stats.map(({ id }) => id)).toEqual(['38900', '42660', '44060']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const lookup = new URL(fetchMock.mock.calls[0]![0]);
+    expect(lookup.pathname).toContain('v5vt-e7vw');
+    expect(lookup.searchParams.get('$where')).toContain("year='2021'");
+  });
+
   it('reports the full match count when a row budget truncates a type-wide scan', async () => {
     await markCovered(mirror.stores.deployment, FULL_SCOPE);
     const scan = await mirror.areaStatsByType({
@@ -739,6 +796,100 @@ describe('area routing', () => {
 });
 
 describe('provider aggregations (full-corpus gate)', () => {
+  it('lists all five Pontotoc residential fiber companies and keeps their national footprints', async () => {
+    const companies = [
+      ['130077', 'AT&T Inc.'],
+      ['130137', 'Block Communications, Inc.'],
+      ['140030', 'Fail Telecommunication Corporation'],
+      ['430063', 'North East Fiber LLC'],
+      ['430086', 'Tombigbee Fiber, LLC'],
+    ] as const;
+    const rows = companies.map(([hoconum, holdingcompanyname], i) => ({
+      sid: `county-${i}`,
+      hoconum,
+      holdingcompanyname,
+      blockcode: '281159503002055',
+      stateabbr: 'MS',
+      techcode: '50',
+      consumer: '1',
+      business: '0',
+    }));
+    await mirror.stores.deployment.applyBatch(
+      [
+        ...rows,
+        { ...rows[0]!, sid: 'duplicate' },
+        {
+          ...rows[0]!,
+          sid: 'out-of-state',
+          blockcode: '530330001001001',
+          stateabbr: 'WA',
+          techcode: '70',
+        },
+        { ...rows[0]!, sid: 'business-only', hoconum: '991111', consumer: '0', business: '1' },
+        { ...rows[0]!, sid: 'consumer-cable', hoconum: '991111', techcode: '43' },
+        { ...rows[0]!, sid: 'next-county', hoconum: '992222', blockcode: '281169503002055' },
+      ],
+      [],
+    );
+    (await mirror.stores.providerDim.raw()).exec('UPDATE provider_alias_repair SET complete = 0');
+    await repairProviderAliases(mirror.stores);
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    const service = makeService(mirror);
+    const options = { countyFips: '28115', market: 'consumer', techCodes: ['50'] } as const;
+    const filters = { ...options, techCodes: [...options.techCodes] };
+    const result = await service.searchProviders(filters, ctx);
+    expect(result.scanTruncated).toBe(false);
+    expect(result.providers.map((p) => [p.hoconum, p.holdingCompanyName])).toEqual(companies);
+    expect(result.providers[0]).toMatchObject({
+      statesServed: ['MS', 'WA'],
+      techCodes: ['50', '70'],
+    });
+    const page = await service.searchProviders({ ...filters, offset: 4, limit: 2 }, ctx);
+    expect(page.matched).toBe(5);
+    expect(page.providers.map((p) => p.hoconum)).toEqual(['430086']);
+    const exhausted = await service.searchProviders({ ...filters, offset: 5 }, ctx);
+    expect(exhausted.providers).toEqual([]);
+    const business = await service.searchProviders(
+      { state: 'MS', market: 'business', techCodes: ['50'] },
+      ctx,
+    );
+    expect(business.providers.map((p) => p.hoconum)).toEqual(['991111']);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('uses case-insensitive literal name fragments including punctuation on a complete mirror', async () => {
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    await mirror.stores.providerDim.applyBatch(
+      [
+        {
+          combo: 'literal-1',
+          hoconum: '900001',
+          holdingcompanyname: 'AT&T',
+          stateabbr: 'DC',
+          techcode: '50',
+        },
+        {
+          combo: 'literal-2',
+          hoconum: '900002',
+          holdingcompanyname: 'SBC_wireless 100%',
+          stateabbr: 'DC',
+          techcode: '50',
+        },
+      ],
+      [],
+    );
+    const service = makeService(mirror);
+    for (const [nameSearch, hoconum] of [
+      ['mcast', '130235'],
+      ['AT&t', '900001'],
+      ['_', '900002'],
+      ['%', '900002'],
+    ] as const) {
+      const result = await service.searchProviders({ nameSearch }, ctx);
+      expect(result.providers.map((p) => p.hoconum)).toEqual([hoconum]);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it('serves searchProviders live under partial coverage', async () => {
     const service = makeService(mirror);
     fetchMock.mockResolvedValueOnce(liveJson([]));
@@ -818,6 +969,7 @@ describe('provider aggregations (full-corpus gate)', () => {
         d_7: 50,
         d_8: 40,
       },
+      uploadSpeedTierPopulation: { u_4: 100, u_5: 10 },
     });
   });
 

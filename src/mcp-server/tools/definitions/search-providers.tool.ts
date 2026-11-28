@@ -1,24 +1,30 @@
 /**
- * @fileoverview FCC ISP search — finds holding companies by name, state, and technology.
+ * @fileoverview FCC ISP search by filed name, geography, technology and market.
  * @module mcp-server/tools/definitions/search-providers.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { TECH_CODES } from '@/services/open-data/types.js';
+import { pageLimit } from '../page-limit.js';
 
-export const searchProvidersTool = tool('fcc_search_providers', {
+const TOOL_NAME = 'fcc_search_providers';
+// Live pages resolve one national footprint per returned company within a shared 30 s deadline.
+const page = pageLimit(TOOL_NAME, 200, 50);
+
+export const searchProvidersTool = tool(TOOL_NAME, {
   title: 'Search Broadband Providers',
   description:
-    'Searches for ISPs by holding company name, filtered by state and technology type. ' +
+    'Searches for ISPs by holding company name, state, county, technology and consumer or business market. ' +
     'Returns a deduplicated list of matching providers with hoconum identifiers for follow-up calls to fcc_get_provider. ' +
     'Answers "which ISPs serve Washington with fiber?" and "find all Comcast entities." ' +
-    'Geographic filtering is state-level; sub-state granularity requires cross-referencing block data. ' +
+    'A county match means the provider filed at least one matching block in the county. ' +
     'Against the live FCC API the search reads a bounded window of deployment rows to find which holding companies match, so when scanTruncated comes back true the providers are a sample of the matches rather than every one of them and no true match count is available; a narrower filter raises the share of matches the sample surfaces but cannot make it complete, and only a deployment running the local Form 477 mirror returns every match. ' +
     'The sample is of which companies come back — every company that does carries its complete national footprint, since statesServed and techCodes are resolved per company rather than read off the window, at the cost of one lookup per provider returned. ' +
-    'Data is from FCC Form 477 (as of June 2021).',
+    'Data is from FCC Form 477 (as of June 2021). Follow nextOffset with the same filters until it is absent.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -26,7 +32,7 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       .string()
       .optional()
       .describe(
-        'Partial holding company name to search (case-insensitive). e.g., "Comcast", "T-Mobile", "Frontier". Omit to list all providers in a state.',
+        'Case-insensitive literal fragment of a filed holding company name (e.g., "mcast", "AT&T", or "_"). Blank or omitted searches every name.',
       ),
     state: z
       .string()
@@ -34,6 +40,19 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       .optional()
       .describe(
         '2-letter state abbreviation (e.g., "WA") to limit results to providers serving that state. Matches individual deployment filings, so every filter given must hold on one filing together — a provider is returned for state="WA" with tech_filter=["50"] only if it filed fiber in Washington, not if it filed fiber elsewhere and something else in Washington.',
+      ),
+    county_fips: z
+      .string()
+      .regex(/^\d{5}$/)
+      .optional()
+      .describe(
+        'Five-digit county FIPS GEOID from fcc_search_geographies, including leading zeros. When state is also set, its code must match the county prefix.',
+      ),
+    market: z
+      .enum(['consumer', 'business'])
+      .optional()
+      .describe(
+        'Require a filing offering consumer or business service. Omit to include both markets.',
       ),
     tech_filter: z
       .array(z.enum(TECH_CODES))
@@ -49,13 +68,7 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       .describe(
         'Number of sorted distinct providers to skip. Live continuation covers the sampled set only; samples may differ between calls.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(200)
-      .default(50)
-      .describe('Maximum number of distinct providers to return.'),
+    limit: page.input,
   }),
 
   output: z.object({
@@ -138,6 +151,11 @@ export const searchProvidersTool = tool('fcc_search_providers', {
           .string()
           .optional()
           .describe('State filter applied. Absent for nationwide searches.'),
+        countyFips: z.string().optional().describe('County FIPS GEOID filter applied.'),
+        market: z
+          .enum(['consumer', 'business'])
+          .optional()
+          .describe('Filing market filter applied.'),
         techFilter: z
           .array(z.string())
           .optional()
@@ -148,7 +166,7 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       .string()
       .optional()
       .describe(
-        'Guidance about the result set — that the list was capped at the limit, that the upstream scan returned a sample rather than every match, and how to broaden the search when nothing matched. Absent when none applies.',
+        'Page-size adjustment, continuation guidance, live sample disclosure, or guidance when nothing matched. Absent when none applies.',
       ),
   },
 
@@ -174,6 +192,8 @@ export const searchProvidersTool = tool('fcc_search_providers', {
         const lines: string[] = [];
         if (filters.nameSearch) lines.push(`- **Name search:** "${filters.nameSearch}"`);
         if (filters.state) lines.push(`- **State:** ${filters.state}`);
+        if (filters.countyFips) lines.push(`- **County FIPS:** ${filters.countyFips}`);
+        if (filters.market) lines.push(`- **Market:** ${filters.market}`);
         if (filters.techFilter?.length)
           lines.push(`- **Tech filter:** ${filters.techFilter.join(', ')}`);
         return lines.length > 0
@@ -196,6 +216,12 @@ export const searchProvidersTool = tool('fcc_search_providers', {
         'Use a USPS state or territory abbreviation such as WA or PR, or omit state to search nationwide.',
     },
     {
+      reason: 'county_state_mismatch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The county FIPS prefix does not match the given state.',
+      recovery: 'Omit state or select the state matching the county FIPS prefix.',
+    },
+    {
       reason: 'live_search_timeout',
       code: JsonRpcErrorCode.Timeout,
       retryable: false,
@@ -207,25 +233,38 @@ export const searchProvidersTool = tool('fcc_search_providers', {
   ],
 
   async handler(input, ctx) {
-    if (input.state !== undefined && !STATE_ABBR_TO_FIPS.has(input.state)) {
+    const stateFips = input.state && STATE_ABBR_TO_FIPS.get(input.state);
+    if (input.state !== undefined && !stateFips) {
       throw ctx.fail(
         'unknown_state',
         `"${input.state}" is not a USPS state or territory abbreviation.`,
       );
     }
+    if (stateFips && input.county_fips && !input.county_fips.startsWith(stateFips)) {
+      throw ctx.fail(
+        'county_state_mismatch',
+        `County FIPS "${input.county_fips}" is outside state "${input.state}".`,
+      );
+    }
+    const nameSearch = input.name_search?.trim() ? input.name_search : undefined;
+    const { limit, notice: clampNotice } = page.apply(input.limit, ctx);
     ctx.log.info('fcc_search_providers', {
-      nameSearch: input.name_search,
+      nameSearch,
       state: input.state,
+      countyFips: input.county_fips,
+      market: input.market,
       techFilter: input.tech_filter,
     });
 
     const service = getOpenDataService();
     const search = await service.searchProviders(
       {
-        ...(input.name_search !== undefined && { nameSearch: input.name_search }),
+        ...(nameSearch && { nameSearch }),
         ...(input.state !== undefined && { state: input.state }),
+        ...(input.county_fips && { countyFips: input.county_fips }),
+        ...(input.market && { market: input.market }),
         ...(input.tech_filter?.length && { techCodes: input.tech_filter }),
-        limit: input.limit,
+        limit,
         offset: input.offset,
       },
       ctx,
@@ -239,8 +278,10 @@ export const searchProvidersTool = tool('fcc_search_providers', {
     });
 
     const appliedFilters = {
-      ...(input.name_search !== undefined && { nameSearch: input.name_search }),
+      ...(nameSearch && { nameSearch }),
       ...(input.state !== undefined && { state: input.state }),
+      ...(input.county_fips && { countyFips: input.county_fips }),
+      ...(input.market && { market: input.market }),
       ...(input.tech_filter?.length && { techFilter: input.tech_filter }),
     };
     ctx.enrich({
@@ -257,9 +298,14 @@ export const searchProvidersTool = tool('fcc_search_providers', {
      * Every notice source lands in the single `notice` field (ctx.enrich.truncated
      * routes through it too, last-wins), so compose one string and emit it once.
      */
-    const notices: string[] = [];
+    const notices = clampNotice ? [clampNotice] : [];
+    if (input.county_fips) {
+      notices.push(
+        'County results show providers that filed at least one matching block in the county. Countywide or address-level coverage requires separate evidence.',
+      );
+    }
     const nextOffset =
-      input.offset + providers.length < search.matched
+      providers.length > 0 && input.offset + providers.length < search.matched
         ? input.offset + providers.length
         : undefined;
     const listTruncated = nextOffset !== undefined;
@@ -282,8 +328,10 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       );
     } else if (providers.length === 0) {
       const criteria = [
-        input.name_search && `name="${input.name_search}"`,
+        nameSearch && `name="${nameSearch}"`,
         input.state && `state="${input.state}"`,
+        input.county_fips && `county FIPS="${input.county_fips}"`,
+        input.market && `market="${input.market}"`,
         input.tech_filter?.length && `tech codes=[${input.tech_filter.join(', ')}]`,
       ]
         .filter(Boolean)
@@ -295,13 +343,16 @@ export const searchProvidersTool = tool('fcc_search_providers', {
        * under more than one name. Naming that beats a generic "remove filters".
        */
       const nameWithFiling =
-        input.name_search !== undefined &&
-        (input.state !== undefined || !!input.tech_filter?.length);
+        nameSearch &&
+        (input.state !== undefined ||
+          input.county_fips ||
+          input.market ||
+          input.tech_filter?.length);
       notices.push(
         criteria
           ? `No providers matched ${criteria}. ${
               nameWithFiling
-                ? `Every filter has to hold on one deployment filing together, and a holding company can file some technologies or states under an acquired brand name rather than the one searched — so search name="${input.name_search}" alone and read statesServed and techCodes off the result, which cover the whole company.`
+                ? `Every filter has to hold on one deployment filing together, and a holding company can file some technologies or states under an acquired brand name rather than the one searched — so search name="${nameSearch}" alone and read statesServed and techCodes off the result, which cover the whole company.`
                 : 'Try a shorter name fragment or remove filters.'
             }`
           : 'No providers matched. FCC Open Data returned no deployment rows for an unfiltered search.',
@@ -309,7 +360,7 @@ export const searchProvidersTool = tool('fcc_search_providers', {
     }
     const notice = notices.join(' ');
     if (listTruncated) {
-      ctx.enrich.truncated({ shown: providers.length, cap: input.limit, guidance: notice });
+      ctx.enrich.truncated({ shown: providers.length, cap: limit, guidance: notice });
     } else if (notice) {
       ctx.enrich.notice(notice);
     }
@@ -319,7 +370,7 @@ export const searchProvidersTool = tool('fcc_search_providers', {
       ...(nextOffset !== undefined && { nextOffset }),
       providers,
       totalFound: providers.length,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: FORM477_SNAPSHOT_LABEL,
     };
   },
 

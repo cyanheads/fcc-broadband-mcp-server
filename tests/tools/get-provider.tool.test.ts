@@ -4,7 +4,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProviderTool } from '@/mcp-server/tools/definitions/get-provider.tool.js';
 
@@ -29,6 +29,7 @@ const MOCK_SUMMARY = {
     d_7: 118706136,
     d_8: 118706136,
   },
+  uploadSpeedTierPopulation: {},
 };
 
 describe('getProviderTool', () => {
@@ -104,12 +105,37 @@ describe('getProviderTool', () => {
     expect(result.speedTierPopulation.length).toBe(5);
   });
 
+  it('reports published upload population as a separate direction in both result surfaces', async () => {
+    mockGetProviderSummary.mockResolvedValue({
+      hoconum: '130079',
+      holdingCompanyName: 'Radiate Holdings, LP',
+      techCodes: ['30'],
+      speedTierPopulation: { d_5: 8952853 },
+      uploadSpeedTierPopulation: { u_1: 8957060, u_4: 8952835, u_5: 3056565, u_9: 0 },
+    });
+    const wire = await runToolContract(getProviderTool, { hoconum: '130079' });
+    expect(wire.structuredContent).toMatchObject({
+      speedTierPopulation: [{ tier: '100 Mbps', population: 8952853 }],
+      uploadSpeedTierPopulation: [
+        { tier: '0.2 Mbps or any', population: 8957060 },
+        { tier: '10 Mbps', population: 8952835 },
+        { tier: '25 Mbps', population: 3056565 },
+      ],
+    });
+    const rendered = JSON.stringify(wire.content);
+    expect(rendered).toContain('Download Speed');
+    expect(rendered).toContain('Upload Speed');
+    expect(rendered).toContain('8,952,835');
+    expect(rendered).toContain('3,056,565');
+  });
+
   it('returns an empty profile body when the provider reports no national coverage', async () => {
     mockGetProviderSummary.mockResolvedValue({
       hoconum: '130982',
       holdingCompanyName: 'Zayo Group, LLC',
       techCodes: [],
       speedTierPopulation: {},
+      uploadSpeedTierPopulation: {},
     });
     const ctx = createMockContext({ errors: getProviderTool.errors });
     const input = getProviderTool.input.parse({ hoconum: '130982' });
@@ -118,6 +144,29 @@ describe('getProviderTool', () => {
     expect(result.techCodes).toEqual([]);
     expect(result.techLabels).toEqual([]);
     expect(result.speedTierPopulation).toEqual([]);
+    expect(result.uploadSpeedTierPopulation).toEqual([]);
+    const wire = await runToolContract(getProviderTool, { hoconum: '130982' });
+    expect(wire.structuredContent).toMatchObject({
+      notice: expect.stringContaining('fcc_search_availability'),
+    });
+    expect(JSON.stringify(wire.content)).toContain(
+      getProviderTool.enrichment!.notice.parse(Reflect.get(wire.structuredContent!, 'notice')),
+    );
+  });
+
+  it('omits the empty population notice when only upload coverage is reported', async () => {
+    mockGetProviderSummary.mockResolvedValue({
+      ...MOCK_SUMMARY,
+      speedTierPopulation: {},
+      uploadSpeedTierPopulation: { u_4: 500 },
+    });
+    const wire = await runToolContract(getProviderTool, { hoconum: '130317' });
+    expect(wire.structuredContent).toMatchObject({
+      speedTierPopulation: [],
+      uploadSpeedTierPopulation: [{ tier: '10 Mbps', population: 500 }],
+    });
+    expect(wire.structuredContent).not.toHaveProperty('notice');
+    expect(JSON.stringify(wire.content)).not.toContain('No national population coverage');
   });
 
   it('throws provider_not_found when service returns null', async () => {
@@ -140,7 +189,8 @@ describe('getProviderTool', () => {
         { tier: '25 Mbps', population: 120819661 },
         { tier: '100 Mbps', population: 120686133 },
       ],
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      uploadSpeedTierPopulation: [],
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = getProviderTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -154,17 +204,16 @@ describe('getProviderTool', () => {
     expect(text).not.toContain('Locations');
   });
 
-  it('formats the no-national-coverage case without an empty coverage table', () => {
-    const output = {
+  it('formats the no-national-coverage case without an empty coverage table', async () => {
+    mockGetProviderSummary.mockResolvedValue({
       hoconum: '130982',
       holdingCompanyName: 'Zayo Group, LLC',
       techCodes: [],
-      techLabels: [],
-      speedTierPopulation: [],
-      dataVintage: 'June 2021 (last Form 477 filing period)',
-    };
-    const blocks = getProviderTool.format!(output);
-    const text = (blocks[0] as { text: string }).text;
+      speedTierPopulation: {},
+      uploadSpeedTierPopulation: {},
+    });
+    const wire = await runToolContract(getProviderTool, { hoconum: '130982' });
+    const text = JSON.stringify(wire.content);
     expect(text).toContain('130982');
     expect(text).toContain('Zayo Group, LLC');
     expect(text).toContain('No national population coverage');
@@ -178,7 +227,8 @@ describe('getProviderTool', () => {
       techCodes: ['50'],
       techLabels: ['Fiber to premises'],
       speedTierPopulation: [],
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      uploadSpeedTierPopulation: [],
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = getProviderTool.format!(output);
     expect(blocks.length).toBeGreaterThan(0);

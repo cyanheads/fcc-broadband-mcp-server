@@ -7,7 +7,6 @@
  */
 
 import { createApp, disabledTool } from '@cyanheads/mcp-ts-core';
-import { parseConfig } from '@cyanheads/mcp-ts-core/config';
 import { getServerConfig } from './config/server-config.js';
 import { allPromptDefinitions } from './mcp-server/prompts/definitions/index.js';
 import { allResourceDefinitions } from './mcp-server/resources/definitions/index.js';
@@ -19,7 +18,6 @@ import {
   initOpenDataService,
 } from './services/open-data/open-data-service.js';
 
-parseConfig();
 const serverConfig = getServerConfig();
 const hasBdcCredentials = !!(serverConfig.bdcUsername && serverConfig.bdcHashValue);
 
@@ -61,7 +59,7 @@ await createApp({
     'server/discover': { ttlMs: 3_600_000, cacheScope: 'public' },
     'resources/read': { ttlMs: 86_400_000, cacheScope: 'public' },
   },
-  instructions: `The three area tools accept Form 477 filings from December 2016 through June 2021. Use fcc_list_filing_periods to choose an as_of_date and carry it through comparisons and rankings. June 2021 is the default and the vintage for block offerings and provider profiles. Resolve named geographies with fcc_search_geographies. For a location, pass the 2010-vintage blockFips from fcc_geocode_block to fcc_search_availability and use hoconum for the national fcc_get_provider profile. Historical block coverage cannot establish current address service or funding eligibility. Area tools default to terrestrial coverage and their 100 Mbps tier means 100/10. ${hasBdcCredentials ? 'For newer BDC bulk-file manifests, call fcc_list_filing_periods with include_bdc=true before fcc_list_downloads. The credentialed API allows 10 calls per minute.' : 'BDC bulk-file manifests are unavailable in this deployment.'}`,
+  instructions: `The three area tools accept Form 477 filings from December 2016 through June 2021. Use fcc_list_filing_periods to choose an as_of_date and carry it through comparisons and rankings. June 2021 is the latest Form 477 snapshot served here, the default area filing and the vintage for block offerings and provider profiles. Resolve named geographies with fcc_search_geographies. For a location, pass the 2010-vintage blockFips from fcc_geocode_block to fcc_search_availability and use hoconum for the national fcc_get_provider profile. Historical block coverage cannot establish current address service or funding eligibility. Area tools default to terrestrial coverage and their 100 Mbps tier means 100/10. ${hasBdcCredentials ? 'For newer BDC bulk-file manifests, call fcc_list_filing_periods with include_bdc=true before fcc_list_downloads. The credentialed API allows 10 calls per minute.' : 'BDC bulk-file manifests are unavailable in this deployment.'}`,
   setup(core) {
     initGeoApiService(core.config, core.storage);
     initOpenDataService(core.config, core.storage, serverConfig);

@@ -81,6 +81,17 @@ describe('fcc_search_geographies', () => {
     expect(result.structuredContent).not.toHaveProperty('notice');
   });
 
+  it('applies the cap upstream and reports a fully returned small result without continuation', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json(rows));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await runToolContract(searchGeographiesTool, { name: 'Casper', limit: 13_000 });
+    expect(new URL(fetchMock.mock.calls[0]![0]).searchParams.get('$limit')).toBe('12501');
+    const notice = 'Requested limit 13000 exceeds the page cap of 12500; applied limit 12500.';
+    expect(result.structuredContent).toMatchObject({ count: 3, notice });
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
+    expect(JSON.stringify(result.content)).toContain(notice);
+  });
+
   it('uses defaults and treats a blank optional type as omitted', async () => {
     const fetchMock = vi.fn().mockResolvedValue(Response.json([]));
     vi.stubGlobal('fetch', fetchMock);
@@ -99,7 +110,6 @@ describe('fcc_search_geographies', () => {
     { name: '' },
     { name: '  ' },
     { name: true },
-    { name: 'a', limit: 101 },
     { name: 'a', limit: 0 },
     { name: 'a', offset: -1 },
     { name: 'a', offset: 0.5 },

@@ -6,8 +6,7 @@
  * one). Also owns the row ceilings the specs declare and the read facade
  * imports, and the `mirror_coverage` bookkeeping table (which state-scoped
  * ingest units have fully drained, plus the full-corpus marker), which lives in
- * the deployment database and is created via idempotent DDL on the raw handle,
- * independently of the deployment schema migration.
+ * the deployment database and is upgraded alongside its schema.
  * @module services/open-data/mirror/stores
  */
 
@@ -17,6 +16,8 @@ import {
   type SqliteHandle,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
+import { UPLOAD_SPEED_TIER_COLUMNS } from '../types.js';
+import { prefixUpperBound } from './state-fips.js';
 
 /*
  * Per-store row ceilings, declared on the specs below and imported by the read
@@ -87,7 +88,7 @@ export function createForm477Stores(dir: string): Form477Stores {
         business: 'TEXT',
         ...DEPLOYMENT_IDENTITY_COLUMNS,
       },
-      version: 2,
+      version: 3,
       migrations: [
         {
           version: 2,
@@ -99,6 +100,16 @@ export function createForm477Stores(dir: string): Form477Stores {
                 handle.exec(`ALTER TABLE deployment ADD COLUMN ${name} ${type}`);
               }
             }
+          },
+        },
+        {
+          version: 3,
+          up(handle) {
+            ensureCoverageTable(handle);
+            handle.exec(
+              'ALTER TABLE mirror_coverage ADD COLUMN verified INTEGER NOT NULL DEFAULT 0',
+            );
+            verifyLegacyCoverage(handle);
           },
         },
       ],
@@ -141,7 +152,29 @@ export function createForm477Stores(dir: string): Form477Stores {
         d_6: 'TEXT',
         d_7: 'TEXT',
         d_8: 'TEXT',
+        ...Object.fromEntries(UPLOAD_SPEED_TIER_COLUMNS.map((column) => [column, 'TEXT'])),
       },
+      version: 2,
+      migrations: [
+        {
+          version: 2,
+          up(handle) {
+            const columns = handle
+              .prepare<{ name: string }>('PRAGMA table_info(provider_summary)')
+              .all();
+            for (const name of UPLOAD_SPEED_TIER_COLUMNS) {
+              if (!columns.some((column) => column.name === name)) {
+                handle.exec(`ALTER TABLE provider_summary ADD COLUMN ${name} TEXT`);
+              }
+            }
+            // A v1 cursor or completed marker did not include upload columns.
+            handle.exec(`UPDATE mirror_sync_state
+              SET status = 'pending', cursor = NULL, checkpoint = NULL, started_at = NULL,
+                  completed_at = NULL, total = NULL, error = NULL, mode = NULL
+              WHERE id = 1`);
+          },
+        },
+      ],
       indexes: [{ columns: ['hoconum'] }],
       limits: { limit: MAX_PROVIDER_SUMMARY_ROWS },
     }),
@@ -168,10 +201,35 @@ export function createForm477Stores(dir: string): Form477Stores {
         holdingcompanyname: 'TEXT',
         stateabbr: 'TEXT',
         techcode: 'TEXT',
+        consumer: 'TEXT',
+        business: 'TEXT',
       },
       fts: ['holdingcompanyname'],
       indexes: [{ columns: ['hoconum'] }],
       limits: { limit: MAX_PROVIDER_SEARCH_ROWS },
+      version: 2,
+      migrations: [
+        {
+          version: 2,
+          up(handle) {
+            const columns = handle
+              .prepare<{ name: string }>('PRAGMA table_info(provider_dim)')
+              .all();
+            if (!columns.some(({ name }) => name === 'consumer')) {
+              handle.exec('ALTER TABLE provider_dim ADD COLUMN consumer TEXT');
+            }
+            if (!columns.some(({ name }) => name === 'business')) {
+              handle.exec('ALTER TABLE provider_dim ADD COLUMN business TEXT');
+            }
+            handle.exec(`CREATE TABLE provider_alias_repair (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              cursor INTEGER NOT NULL,
+              complete INTEGER NOT NULL
+            );
+            INSERT INTO provider_alias_repair VALUES (1, 0, 0);`);
+          },
+        },
+      ],
     }),
   };
 }
@@ -199,18 +257,14 @@ export function stateScope(fips: string): string {
 /** Coverage scope key for the full-corpus marker. */
 export const FULL_SCOPE = 'full';
 
-const ensured = new WeakSet<object>();
-
-/** Idempotently create the coverage table on the deployment DB handle. */
+/** Create bookkeeping for a fresh deployment store or pre-coverage mirror. */
 function ensureCoverageTable(handle: SqliteHandle): void {
-  if (ensured.has(handle)) return;
   handle.exec(
     `CREATE TABLE IF NOT EXISTS mirror_coverage (
        scope TEXT PRIMARY KEY NOT NULL,
        completed_at TEXT NOT NULL
      )`,
   );
-  ensured.add(handle);
 }
 
 /**
@@ -220,11 +274,10 @@ function ensureCoverageTable(handle: SqliteHandle): void {
  */
 export async function markCovered(deployment: MirrorStore, scope: string): Promise<void> {
   const handle = await deployment.raw();
-  ensureCoverageTable(handle);
   handle
     .prepare(
-      `INSERT INTO mirror_coverage(scope, completed_at) VALUES (?, ?)
-       ON CONFLICT(scope) DO UPDATE SET completed_at = excluded.completed_at`,
+      `INSERT INTO mirror_coverage(scope, completed_at, verified) VALUES (?, ?, 1)
+       ON CONFLICT(scope) DO UPDATE SET completed_at = excluded.completed_at, verified = 1`,
     )
     .run(scope, new Date().toISOString());
 }
@@ -232,11 +285,12 @@ export async function markCovered(deployment: MirrorStore, scope: string): Promi
 /** Whether an ingest scope has been marked fully drained. */
 export async function isCovered(deployment: MirrorStore, scope: string): Promise<boolean> {
   const handle = await deployment.raw();
-  ensureCoverageTable(handle);
   // `!= null` — bun:sqlite returns null for no row where better-sqlite3
   // returns undefined; the shared handle type only guarantees "no row".
   const row = handle
-    .prepare<{ scope: string }>(`SELECT scope FROM mirror_coverage WHERE scope = ?`)
+    .prepare<{ scope: string }>(
+      `SELECT scope FROM mirror_coverage WHERE scope = ? AND verified >= 0`,
+    )
     .get(scope);
   return row != null;
 }
@@ -244,9 +298,52 @@ export async function isCovered(deployment: MirrorStore, scope: string): Promise
 /** All coverage scopes currently marked, ascending. */
 export async function listCovered(deployment: MirrorStore): Promise<string[]> {
   const handle = await deployment.raw();
-  ensureCoverageTable(handle);
   return handle
-    .prepare<{ scope: string }>(`SELECT scope FROM mirror_coverage ORDER BY scope`)
+    .prepare<{ scope: string }>(
+      `SELECT scope FROM mirror_coverage WHERE verified >= 0 ORDER BY scope`,
+    )
     .all()
     .map((r) => r.scope);
+}
+
+/** Check legacy state markers against the deployment blockcode index. */
+function verifyLegacyCoverage(handle: SqliteHandle): void {
+  const legacy = handle
+    .prepare<{ scope: string }>(`SELECT scope FROM mirror_coverage WHERE scope LIKE 'state:%'`)
+    .all();
+  const hasBlock = handle.prepare(
+    'SELECT 1 FROM deployment WHERE blockcode >= ? AND blockcode < ? LIMIT 1',
+  );
+  const verify = handle.prepare('UPDATE mirror_coverage SET verified = ? WHERE scope = ?');
+  let invalidated = false;
+  for (const { scope } of legacy) {
+    const fips = scope.slice('state:'.length);
+    const valid = hasBlock.get(fips, prefixUpperBound(fips)) != null;
+    verify.run(valid ? 1 : -1, scope);
+    invalidated ||= !valid;
+  }
+  if (invalidated) handle.prepare('DELETE FROM mirror_coverage WHERE scope = ?').run(FULL_SCOPE);
+}
+
+/** State scopes whose legacy completion and cursors require a fresh drain. */
+export async function pendingCoverageRepairs(deployment: MirrorStore): Promise<Set<string>> {
+  const handle = await deployment.raw();
+  const pending = handle
+    .prepare<{ scope: string }>('SELECT scope FROM mirror_coverage WHERE verified = -1')
+    .all();
+  return new Set(pending.map(({ scope }) => scope));
+}
+
+/** Whether the provider dimension includes aliases from all existing deployment rows. */
+export async function providerAliasesReady(stores: Form477Stores): Promise<boolean> {
+  const handle = await stores.providerDim.raw();
+  return (
+    handle.prepare<{ complete: number }>('SELECT complete FROM provider_alias_repair').get()
+      ?.complete === 1
+  );
+}
+
+/** A completed provider-summary drain under the schema that imports upload tiers. */
+export async function providerSummaryUploadReady(store: MirrorStore): Promise<boolean> {
+  return (await store.readState()).completedAt !== undefined;
 }

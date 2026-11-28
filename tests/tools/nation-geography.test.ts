@@ -34,6 +34,18 @@ const areaRows = [
 ];
 
 describe('national geography name', () => {
+  it('discloses the ignored ID on a national resource alias', async () => {
+    fetchWithUnavailableLookup();
+    const canonical = await geographySummaryResource.handler(
+      { type: 'nation', id: '0' },
+      createMockContext(),
+    );
+    const alias = await geographySummaryResource.handler(
+      { type: 'nation', id: '53' },
+      createMockContext(),
+    );
+    expect(alias).toEqual({ ...canonical, notice: expect.stringContaining('"53"') });
+  });
   beforeEach(() =>
     initOpenDataService({} as AppConfig, {} as StorageService, {
       mirrorEnabled: false,
@@ -105,10 +117,13 @@ describe('national geography name', () => {
       type: 'state',
       id: '53',
     });
+    expect(tool.structuredContent).toHaveProperty('notice', expect.stringContaining('unavailable'));
+    expect(JSON.stringify(tool.content)).toContain('unavailable');
     const resource = await geographySummaryResource.handler(
       { type: 'state', id: '53' },
       createMockContext(),
     );
     expect(resource.geography).toEqual({ type: 'state', id: '53' });
+    expect(resource.notice).toContain('unavailable');
   });
 });

@@ -5,16 +5,25 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
-import { SPEED_TIER_LABELS, TECH_CODE_LABELS } from '@/services/open-data/types.js';
+import {
+  SPEED_TIER_LABELS,
+  TECH_CODE_LABELS,
+  UPLOAD_SPEED_TIER_LABELS,
+} from '@/services/open-data/types.js';
+
+const NO_POPULATION_NOTICE =
+  'No national population coverage is reported for this holding company in the FCC provider summary. Business-only carriers appear this way; use fcc_search_availability for their block-level deployments.';
 
 export const getProviderTool = tool('fcc_get_provider', {
   title: 'Get Provider Profile',
   description:
     'Returns a national-level coverage profile for a specific holding company (by hoconum): ' +
-    'technologies deployed and the population covered at each download speed tier. ' +
+    'technologies deployed and the population covered at each download and upload speed tier. ' +
     'Population figures come from the FCC provider summary table and count each person once, ' +
     'regardless of how many technologies the provider uses to reach them. ' +
+    'Download and upload are separate marginal counts. Joint coverage at a paired speed cannot be inferred. ' +
     'Use fcc_search_providers to find valid hoconum values. ' +
     'Data is from FCC Form 477 (as of June 2021).',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
@@ -51,8 +60,31 @@ export const getProviderTool = tool('fcc_get_provider', {
       .describe(
         'National covered population by download speed tier, from the FCC all-technology rollup. Tiers with no coverage are omitted; empty when the provider reports no population coverage.',
       ),
+    uploadSpeedTierPopulation: z
+      .array(
+        z
+          .object({
+            tier: z.string().describe('Upload speed threshold (e.g., "10 Mbps").'),
+            population: z
+              .number()
+              .describe('People covered at or above this upload speed, counted once each.'),
+          })
+          .describe('An upload speed tier with its covered population.'),
+      )
+      .describe(
+        'National covered population by upload speed tier, from the FCC all-technology rollup. Tiers with no coverage are omitted. These marginal counts cannot establish coverage at a paired download/upload speed.',
+      ),
     dataVintage: z.string().describe('Data vintage — Form 477 data as of June 2021.'),
   }),
+
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Explanation and block lookup guidance when both national population tier arrays are empty.',
+      ),
+  },
 
   errors: [
     {
@@ -91,10 +123,19 @@ export const getProviderTool = tool('fcc_get_provider', {
         tier: SPEED_TIER_LABELS[tier] ?? tier,
         population,
       }));
+    const uploadSpeedTierPopulation = Object.entries(UPLOAD_SPEED_TIER_LABELS).flatMap(
+      ([column, tier]) => {
+        const population = summary.uploadSpeedTierPopulation[column];
+        return population !== undefined && population > 0 ? [{ tier, population }] : [];
+      },
+    );
 
     const techLabels = summary.techCodes.map(
       (code) => TECH_CODE_LABELS[code] ?? `Technology ${code}`,
     );
+    if (speedTierPopulation.length === 0 && uploadSpeedTierPopulation.length === 0) {
+      ctx.enrich.notice(NO_POPULATION_NOTICE);
+    }
 
     ctx.log.info('fcc_get_provider succeeded', {
       hoconum: summary.hoconum,
@@ -107,7 +148,8 @@ export const getProviderTool = tool('fcc_get_provider', {
       techCodes: summary.techCodes,
       techLabels,
       speedTierPopulation,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      uploadSpeedTierPopulation,
+      dataVintage: FORM477_SNAPSHOT_LABEL,
     };
   },
 
@@ -124,17 +166,22 @@ export const getProviderTool = tool('fcc_get_provider', {
       }
     }
 
-    if (result.speedTierPopulation.length > 0) {
-      lines.push('', '### Speed Tier Coverage (National Population)');
+    for (const [direction, tiers] of [
+      ['Download', result.speedTierPopulation],
+      ['Upload', result.uploadSpeedTierPopulation],
+    ] as const) {
+      if (tiers.length === 0) continue;
+      lines.push('', `### ${direction} Speed Tier Coverage (National Population)`);
       lines.push('| Speed Tier | Population |');
       lines.push('|:-----------|:-----------|');
-      for (const tier of result.speedTierPopulation) {
+      for (const tier of tiers) {
         lines.push(`| ${tier.tier} | ${tier.population.toLocaleString()} |`);
       }
-    } else {
+    }
+    if (result.speedTierPopulation.length > 0 || result.uploadSpeedTierPopulation.length > 0) {
       lines.push(
         '',
-        'No national population coverage is reported for this holding company in the FCC provider summary. Business-only carriers appear this way; use fcc_search_availability for their block-level deployments.',
+        'Each direction reports a separate population count. Coverage at a paired download/upload speed cannot be inferred.',
       );
     }
 

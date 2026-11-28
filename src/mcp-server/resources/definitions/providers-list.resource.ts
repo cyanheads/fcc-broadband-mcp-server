@@ -5,6 +5,7 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
+import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 
 /**
@@ -17,7 +18,7 @@ const PAGE_SIZE = 25;
 export const providersListResource = resource('fcc-broadband://providers/list/{offset}', {
   name: 'fcc-broadband-providers-list',
   description:
-    'One page of the Form 477 holding-company directory: up to 25 holding company numbers (hoconum) ordered by hoconum ascending, each resolved to its company name. ' +
+    'One page of companies with a June 2021 national all-technology population row: up to 25 holding company numbers (hoconum) ordered by hoconum ascending, each resolved to its company name when available. ' +
     'Read fcc-broadband://providers/list/0 for the first page, then follow the nextOffset each response carries; every page also reports the directory total. ' +
     'Paging is for browsing the directory — to find one company by name, call fcc_search_providers instead. ' +
     'Feed a hoconum to fcc_get_provider for that company national coverage profile. ' +
@@ -43,7 +44,7 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
               .string()
               .optional()
               .describe(
-                'Holding company name from the FCC deployment table. Omitted when no deployment row carries this hoconum or the lookup failed.',
+                'Holding company name from the FCC deployment table. The page notice distinguishes unmatched and unavailable names.',
               ),
           })
           .describe('A holding company entry.'),
@@ -56,7 +57,11 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
       .describe(
         'Entries actually returned on this page. Zero when the offset is past the end of the directory.',
       ),
-    total: z.number().describe('Holding companies in the whole directory, across every page.'),
+    total: z
+      .number()
+      .describe(
+        'Holding companies with a national all-technology population row, across every page.',
+      ),
     nextOffset: z
       .number()
       .optional()
@@ -76,9 +81,11 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
     const service = getOpenDataService();
     const page = await service.listProviders({ limit: PAGE_SIZE, offset }, ctx);
 
+    const unavailableIds = new Set<string>();
     const names = await service.getProviderNames(
       page.providers.map((p) => p.hoconum),
       ctx,
+      unavailableIds,
     );
     const providers = page.providers.map((p) => {
       const holdingCompanyName = names.get(p.hoconum);
@@ -107,21 +114,31 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
           : `Showing holding companies ${range} — this is the last page.`,
       );
     }
-    const unresolved = providers.filter((p) => p.holdingCompanyName === undefined).length;
-    if (unresolved > 0) {
+    const unmatched = providers.filter(
+      (p) => p.holdingCompanyName === undefined && !unavailableIds.has(p.hoconum),
+    );
+    const unavailable = providers.filter((p) => unavailableIds.has(p.hoconum));
+    if (unmatched.length > 0) {
       notices.push(
-        `${unresolved} of the ${providers.length} entries have no holdingCompanyName — the FCC deployment table returned no row for those holding company numbers.`,
+        `${unmatched.length} of the ${providers.length} entries have no holdingCompanyName because the FCC deployment lookup returned no name for these holding company numbers: ${unmatched.map((p) => p.hoconum).join(', ')}.`,
+      );
+    }
+    if (unavailable.length > 0) {
+      notices.push(
+        `The FCC deployment name lookup was unavailable for holding company numbers ${unavailable.map((p) => p.hoconum).join(', ')}. Retry the page to resolve those names.`,
       );
     }
     notices.push(
       'To go the other way and resolve a company name to its hoconum, call fcc_search_providers rather than paging this directory.',
+      'This directory counts companies with a June 2021 national all-technology population row. To include companies with deployment filings only, use fcc_search_providers on a full mirror.',
     );
 
     ctx.log.info('fcc-broadband-providers-list', {
       offset,
       count: providers.length,
       total: page.total,
-      unresolved,
+      unmatched: unmatched.length,
+      unavailable: unavailable.length,
     });
 
     return {
@@ -131,7 +148,7 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
       count: providers.length,
       total: page.total,
       ...(hasMore && { nextOffset }),
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: FORM477_SNAPSHOT_LABEL,
       notice: notices.join(' '),
     };
   },

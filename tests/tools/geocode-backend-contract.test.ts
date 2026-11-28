@@ -39,6 +39,7 @@ it('renders the backend failure reason and retry-later recovery on both surfaces
       code: JsonRpcErrorCode.ServiceUnavailable,
       data: {
         reason: 'geo_backend_unavailable',
+        retryable: true,
         recovery: { hint: expect.stringContaining('Retry these coordinates later') },
       },
     },
@@ -47,7 +48,7 @@ it('renders the backend failure reason and retry-later recovery on both surfaces
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n');
-  expect(text).toContain('geo_backend_unavailable');
+  expect(text).toContain('reason geo_backend_unavailable · retryable');
   expect(text).toContain('Retry these coordinates later');
   expect(text).not.toContain('ClientAuthentication');
   expect(fetchMock).toHaveBeenCalledTimes(4);

@@ -15,6 +15,7 @@ import {
   AREA_TECH_DESCRIPTION,
   AREA_TECH_FILTERS,
 } from '@/services/open-data/area-filters.js';
+import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
 
@@ -111,7 +112,7 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       .min(2)
       .optional()
       .describe(
-        'FIPS GEOIDs to compare. The first 300 distinct IDs are queried; remaining distinct IDs are disclosed as excluded. For all 50 states, omit and set compare_all_states=true.',
+        'GEOIDs to compare. Tribal GEOIDs are four digits followed by uppercase R or T. Malformed tribal IDs are reported alongside valid matches. Find IDs by name with fcc_search_geographies. The first 300 distinct IDs are retained; remaining distinct IDs are disclosed as excluded. For all 50 states, omit and set compare_all_states=true.',
       ),
     compare_all_states: z
       .boolean()
@@ -179,7 +180,7 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       .string()
       .optional()
       .describe(
-        'Composed disclosure naming unmatched retained IDs, excluded unqueried IDs and duplicate IDs with their counts. Absent when none applies.',
+        'Discloses unmatched, excluded or duplicate IDs and optional name lookup outcomes.',
       ),
     appliedFilters: z
       .object({
@@ -230,9 +231,8 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     {
       reason: 'invalid_geography_id_shape',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A geography_ids entry has a digit count that does not match the geography_type (state=2, county=5, cd=4, cbsa=5, place=7).',
-      recovery:
-        'Use the digit count the geography_type expects: state=2, county=5, cd=4, cbsa=5, place=7. A 5-digit county FIPS starts with its 2-digit state prefix.',
+      when: 'A non-tribal GEOID has the wrong shape, or no retained tribal GEOID has the required shape.',
+      recovery: 'Find a GEOID for this type by name with fcc_search_geographies.',
     },
   ],
 
@@ -253,9 +253,13 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       );
     }
 
+    const malformedTribalIds = new Set<string>();
     for (const id of requestedIds) {
       const shapeError = geoidShapeError(input.geography_type, id);
-      if (shapeError) throw ctx.fail('invalid_geography_id_shape', shapeError);
+      if (!shapeError) continue;
+      if (input.geography_type !== 'tribal')
+        throw ctx.fail('invalid_geography_id_shape', shapeError);
+      malformedTribalIds.add(id);
     }
 
     const seen = new Set<string>();
@@ -266,6 +270,13 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     }
     const distinctIds = [...seen];
     const geoIds = distinctIds.slice(0, 300);
+    const queryIds = geoIds.filter((id) => !malformedTribalIds.has(id));
+    if (queryIds.length === 0) {
+      throw ctx.fail(
+        'invalid_geography_id_shape',
+        'None of the retained tribal GEOIDs have four digits followed by uppercase R or T.',
+      );
+    }
     const excludedIds = distinctIds.slice(300);
     const duplicateIds = [...duplicates];
 
@@ -284,7 +295,7 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       {
         asOfDate: input.as_of_date,
         geographyType: input.geography_type,
-        geographyIds: geoIds,
+        geographyIds: queryIds,
         techFilter: input.tech_filter,
         speedDown: input.speed_down,
       },
@@ -296,6 +307,11 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     const disclosures = [
       ...(unmatchedIds.length
         ? [`Unmatched retained IDs (${unmatchedIds.length}): ${unmatchedIds.join(', ')}.`]
+        : []),
+      ...(queryIds.length < geoIds.length
+        ? [
+            `Malformed tribal GEOIDs were omitted from the lookup: ${geoIds.filter((id) => malformedTribalIds.has(id)).join(', ')}. Use four digits followed by uppercase R or T.`,
+          ]
         : []),
       ...(excludedIds.length
         ? [`Excluded unqueried IDs (${excludedIds.length}): ${excludedIds.join(', ')}.`]
@@ -311,8 +327,6 @@ export const compareAreasTool = tool('fcc_compare_areas', {
         { unmatchedIds, excludedIds, duplicateIds },
       );
     }
-    if (disclosures.length) ctx.enrich.notice(disclosures.join(' '));
-
     // Compute derived metrics and sort
     const enriched = stats.map((s) => {
       const coveragePct = s.total > 0 ? ((s.total - s.noCoverage) / s.total) * 100 : 0;
@@ -325,9 +339,9 @@ export const compareAreasTool = tool('fcc_compare_areas', {
         twoProviders: s.twoProviders,
         threeOrMore: s.threeOrMore,
         total: s.total,
-        unservedPct: Math.round(unservedPct * 10) / 10,
-        coveragePct: Math.round(coveragePct * 10) / 10,
-        competitivePct: Math.round(competitivePct * 10) / 10,
+        unservedPct,
+        coveragePct,
+        competitivePct,
       };
     });
 
@@ -337,37 +351,46 @@ export const compareAreasTool = tool('fcc_compare_areas', {
      * coverage or competitive share is good, so the latter two sort ascending.
      */
     const sorted = enriched.sort((a, b) => {
-      switch (input.sort_by) {
-        case 'unserved_pct':
-          return b.unservedPct - a.unservedPct;
-        case 'unserved_pop':
-          return b.noCoverage - a.noCoverage;
-        case 'coverage_pct':
-          return a.coveragePct - b.coveragePct;
-        case 'competitive_pct':
-          return a.competitivePct - b.competitivePct;
-        default:
-          return b.unservedPct - a.unservedPct;
-      }
+      const difference =
+        input.sort_by === 'unserved_pop'
+          ? b.noCoverage - a.noCoverage
+          : input.sort_by === 'coverage_pct'
+            ? a.coveragePct - b.coveragePct
+            : input.sort_by === 'competitive_pct'
+              ? a.competitivePct - b.competitivePct
+              : b.unservedPct - a.unservedPct;
+      return difference || a.id.localeCompare(b.id);
     });
 
-    // Optional name availability does not block data; caller cancellation still ends the call.
-    const names = await service
-      .getGeographyNames(
-        input.geography_type,
-        sorted.map((s) => s.id),
-        requestCtx,
-        input.as_of_date,
-      )
-      .catch((error: unknown) => {
-        if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
-          throw error;
-        return new Map<string, string>();
-      });
+    const ids = sorted.map((s) => s.id);
+    const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
+    const names =
+      (await readOptionalNames(
+        () =>
+          service.getGeographyNames(
+            input.geography_type,
+            ids,
+            requestCtx,
+            input.as_of_date,
+            availability,
+          ),
+        ids,
+        availability,
+        requestCtx.signal,
+      )) ?? new Map<string, string>();
+    disclosures.push(...geographyNameNotices(ids, names, availability.unavailableIds));
+    if (disclosures.length) ctx.enrich.notice(disclosures.join(' '));
 
     const areas = sorted.map((s, i) => {
       const name = names.get(s.id);
-      return { ...s, ...(name && { name }), rank: i + 1 };
+      return {
+        ...s,
+        ...(name && { name }),
+        rank: i + 1,
+        unservedPct: Math.round(s.unservedPct * 10) / 10,
+        coveragePct: Math.round(s.coveragePct * 10) / 10,
+        competitivePct: Math.round(s.competitivePct * 10) / 10,
+      };
     });
 
     ctx.log.info('fcc_compare_areas succeeded', {

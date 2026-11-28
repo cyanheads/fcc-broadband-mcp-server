@@ -70,7 +70,8 @@ Use Census or BLS MCP tools to correlate broadband access with:
 
 ### Step 4 — Provider landscape
 Use \`fcc_search_providers\` and \`fcc_compare_areas\` to:
-- Identify which ISPs serve the region and what technologies they deploy
+- For each county, resolve its GEOID with \`fcc_search_geographies\`, then pass it as \`county_fips\` to \`fcc_search_providers\`. Select \`market: "consumer"\` for residential service. Report presence in at least one filing and disclose any truncated live search.
+- Use provider national footprints to describe technologies reported by each company
 - Compare counties or areas within the region by coverage metrics
 - Highlight areas with single-provider or no-provider coverage (monopoly/gap zones)
 

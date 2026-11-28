@@ -45,6 +45,73 @@ describe('searchProvidersTool', () => {
     expect(mockSearchProviders).not.toHaveBeenCalled();
   });
 
+  it('omits blank name fragments from the service query and both response surfaces', async () => {
+    const result = await runToolContract(searchProvidersTool, { name_search: '   ' });
+    expect(mockSearchProviders).toHaveBeenCalledWith({ limit: 50, offset: 0 }, expect.anything());
+    expect(result.structuredContent).toMatchObject({ appliedFilters: {} });
+    expect(result.structuredContent).not.toHaveProperty('appliedFilters.nameSearch');
+    expect(JSON.stringify(result.content)).not.toContain('Name search');
+  });
+
+  it('reports county and market scope and the live cap on both surfaces', async () => {
+    mockSearchProviders.mockResolvedValue(sampledScan());
+    const result = await runToolContract(searchProvidersTool, {
+      county_fips: '28115',
+      state: 'MS',
+      market: 'consumer',
+      tech_filter: ['50'],
+    });
+    expect(mockSearchProviders).toHaveBeenCalledWith(
+      {
+        countyFips: '28115',
+        state: 'MS',
+        market: 'consumer',
+        techCodes: ['50'],
+        limit: 50,
+        offset: 0,
+      },
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({
+      scanTruncated: true,
+      appliedFilters: { countyFips: '28115', state: 'MS', market: 'consumer', techFilter: ['50'] },
+    });
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    const content = JSON.stringify(result.content);
+    for (const fragment of [
+      '28115',
+      'consumer',
+      'Upstream scan truncated',
+      'at least one matching block',
+    ]) {
+      expect(content).toContain(fragment);
+    }
+  });
+
+  it('rejects a county from a different state with recovery before service I/O', async () => {
+    const result = await runToolContract(searchProvidersTool, {
+      county_fips: '28115',
+      state: 'WA',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'county_state_mismatch' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('Omit state');
+    expect(mockSearchProviders).not.toHaveBeenCalled();
+  });
+
+  it.each([{ county_fips: '2811' }, { market: 'residential' }])(
+    'rejects invalid filing filters before service I/O: %j',
+    async (input) => {
+      const result = await runToolContract<Parameters<typeof runToolContract>[0]>(
+        searchProvidersTool,
+        input,
+      );
+      expect(result.isError).toBe(true);
+      expect(mockSearchProviders).not.toHaveBeenCalled();
+    },
+  );
+
   it('forwards offset and renders continuation and exhausted pages', async () => {
     mockSearchProviders.mockResolvedValue({ ...completeScan(), matched: 3 });
     const result = await runToolContract(searchProvidersTool, { offset: 1, limit: 1 });
@@ -58,6 +125,17 @@ describe('searchProvidersTool', () => {
     const end = await runToolContract(searchProvidersTool, { offset: 3 });
     expect(JSON.stringify(end.content)).toContain('exhausted');
     expect(JSON.stringify(end.content)).not.toContain('No providers matched');
+  });
+
+  it('reports a clamped limit alongside the live sample disclosure without continuation', async () => {
+    mockSearchProviders.mockResolvedValue(sampledScan());
+    const result = await runToolContract(searchProvidersTool, { limit: 201, tech_filter: [] });
+    expect(mockSearchProviders).toHaveBeenCalledWith({ limit: 200, offset: 0 }, expect.anything());
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toContain('Requested limit 201 exceeds the page cap of 200');
+    expect(notice).toContain('the upstream sample may differ between calls');
+    expect(JSON.stringify(result.content)).toContain(notice);
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
   });
   it.each([false, true])('renders provider search filters when populated=%s', async (filtered) => {
     mockSearchProviders.mockResolvedValue({ providers: MOCK_PROVIDERS, matched: 1 });
@@ -312,7 +390,7 @@ describe('searchProvidersTool', () => {
       offset: 0,
       providers: MOCK_PROVIDERS,
       totalFound: 1,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = searchProvidersTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -349,7 +427,7 @@ describe('searchProvidersTool', () => {
       providers: [],
       offset: 0,
       totalFound: 0,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = searchProvidersTool.format!(output);
     const text = (blocks[0] as { text: string }).text;

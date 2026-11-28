@@ -18,9 +18,9 @@ import { verifyMirror } from '../../scripts/fcc-mirror-verify.js';
 it('reports state coverage, provider-dimension rows and integrity before and after full coverage', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fcc-verify-'));
   const stores = createForm477Stores(dir);
-  const verify = async () => {
+  const verify = async (expectedOk = true) => {
     const lines: string[] = [];
-    expect(await verifyMirror(stores, (line) => lines.push(line))).toBe(true);
+    expect(await verifyMirror(stores, (line) => lines.push(line))).toBe(expectedOk);
     return lines.join('\n');
   };
   try {
@@ -45,14 +45,23 @@ it('reports state coverage, provider-dimension rows and integrity before and aft
     );
     expect(partial).toMatch(/providerDim\s+status=derived\s+rows=\s*1 integrity=ok/);
     expect(partial).toContain('Earlier Area Tables and geography names use FCC Open Data.');
+    expect(partial).toContain('Upload tiers: pending');
 
     await markCovered(stores.deployment, FULL_SCOPE);
+    await stores.providerSummary.writeState({
+      status: 'complete',
+      completedAt: '2026-01-01T00:00:00Z',
+    });
+    expect(await verify(false)).toContain('Provider aliases and markets: pending');
+    (await stores.providerDim.raw()).exec('UPDATE provider_alias_repair SET complete = 1');
     const full = await verify();
     expect(full).toContain('Full-corpus marker: present');
     expect(full).toContain('The mirror covers June 2021 block, area and provider data nationwide.');
     expect(full).toMatch(/deployment\s+status=pending\s+rows=\s*0 integrity=ok/);
     expect(full).toMatch(/providerDim\s+status=derived\s+rows=\s*1 integrity=ok/);
     expect(full).toContain('Earlier Area Tables and geography names use FCC Open Data.');
+    expect(full).toContain('Upload tiers: ready');
+    expect(full).toContain('Provider aliases and markets: ready');
   } finally {
     await closeForm477Stores(stores);
     await rm(dir, { recursive: true, force: true });

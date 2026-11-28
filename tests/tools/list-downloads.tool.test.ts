@@ -95,7 +95,7 @@ describe('listDownloadsTool', () => {
     const ctx = createMockContext({ errors: listDownloadsTool.errors });
     const input = listDownloadsTool.input.parse({
       as_of_date: '2024-06-30',
-      data_type: 'challenge',
+      data_type: 'availability',
       category: 'State',
       technology_type: 'Fixed Broadband',
       state: 'WA',
@@ -105,7 +105,7 @@ describe('listDownloadsTool', () => {
     expect(mockListDownloads).toHaveBeenCalledWith(
       expect.objectContaining({
         asOfDate: '2024-06-30',
-        dataType: 'challenge',
+        dataType: 'availability',
         category: 'State',
         technologyType: 'Fixed Broadband',
         state: 'WA',
@@ -296,9 +296,25 @@ describe('listDownloadsTool', () => {
     );
   });
 
-  it('rejects a limit above the cap and a negative offset', () => {
-    expect(() => listDownloadsTool.input.parse({ as_of_date: '2024-06-30', limit: 201 })).toThrow();
+  it('rejects a nonpositive limit and a negative offset', () => {
+    expect(() => listDownloadsTool.input.parse({ as_of_date: '2024-06-30', limit: 0 })).toThrow();
     expect(() => listDownloadsTool.input.parse({ as_of_date: '2024-06-30', offset: -1 })).toThrow();
+  });
+
+  it('reports a clamped limit alongside the last-page notice on both surfaces', async () => {
+    const result = await runToolContract(listDownloadsTool, {
+      as_of_date: '2024-06-30',
+      limit: 2_201,
+    });
+    expect(mockListDownloads).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 2_200, offset: 0 }),
+      expect.anything(),
+    );
+    const notice =
+      'Requested limit 2201 exceeds the page cap of 2200; applied limit 2200. Showing files 1–1 of 1 — this is the last page.';
+    expect(result.structuredContent).toMatchObject({ pageSize: 2200, count: 1, notice });
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
+    expect(JSON.stringify(result.content)).toContain(notice);
   });
 
   // Rewritten from the pre-pagination assertion that 100 mock files came back as
@@ -494,7 +510,7 @@ describe('listDownloadsTool', () => {
       files: [sparseFile],
       totalFiles: 1,
       asOfDate: '2024-06-30',
-      dataType: 'challenge',
+      dataType: 'availability',
     };
     const blocks = listDownloadsTool.format!(output);
     const text = (blocks[0] as { text: string }).text;

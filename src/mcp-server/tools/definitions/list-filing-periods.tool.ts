@@ -6,14 +6,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { getServerConfig } from '@/config/server-config.js';
 import { getBdcApiService } from '@/services/bdc-api/bdc-api-service.js';
+import { BDC_DATA_TYPES } from '@/services/bdc-api/types.js';
 import { AREA_TABLE_BY_DATE } from '@/services/open-data/area-filing-periods.js';
 
 export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
   title: 'List Filing Periods',
   description:
     'Lists Form 477 filing periods (June 2015 to June 2021) with Area Table availability and BDC as-of dates from the authenticated API (June 2022 onward, requires credentials). ' +
-    'When hasBdcCredentials is true, call this before fcc_list_downloads to determine valid as_of_date values. ' +
-    'Note: there is a data gap between June 2021 (last Form 477) and June 2022 (first BDC filing period).',
+    'When hasBdcCredentials is true, call this before fcc_list_downloads to find valid as_of_date and data_type pairs. ' +
+    'June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -42,6 +43,10 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
               .string()
               .optional()
               .describe('Date the dataset was published, if available.'),
+            dataType: z
+              .enum(BDC_DATA_TYPES)
+              .optional()
+              .describe('BDC manifest type published for this date, when supplied by the FCC.'),
             areaCoverageAvailable: z
               .boolean()
               .optional()
@@ -56,12 +61,16 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
     bdcCount: z
       .number()
       .describe(
-        'Number of BDC periods returned (0 when credentials not configured or include_bdc=false).',
+        'Number of BDC entries returned, counting each date and manifest type separately (0 when credentials are unavailable or include_bdc=false).',
       ),
     hasBdcCredentials: z
       .boolean()
       .describe('Whether BDC API credentials are configured in this deployment.'),
-    dataNote: z.string().describe('Note on data availability and the Form 477 vs. BDC gap.'),
+    dataNote: z
+      .string()
+      .describe(
+        'Note on data availability and the supported Form 477 snapshots and BDC manifests.',
+      ),
   }),
 
   async handler(input, ctx) {
@@ -97,9 +106,9 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
       dataNote:
         'Form 477 periods with areaCoverageAvailable set to true (Yes in the Area Coverage column) can be queried without credentials. ' +
         (hasBdcCredentials
-          ? 'BDC data (2022+) is available as bulk CSV downloads only — use fcc_list_downloads to get file manifests. '
+          ? 'BDC data is available here as bulk downloads only. Use fcc_list_downloads to get the file manifest for the desired date and data type, then analyze the downloaded records separately. '
           : 'BDC bulk downloads are unavailable in this deployment. ') +
-        'There is a data gap between June 2021 (last Form 477) and June 2022 (first BDC period).',
+        'June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
     };
   },
 
@@ -116,10 +125,11 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
 
     for (const p of result.periods) {
       const sourceLabel = p.source === 'form477' ? 'Form 477' : 'BDC';
+      const typeLabel = p.dataType ? ` (${p.dataType})` : '';
       const areaCoverage =
         p.areaCoverageAvailable === undefined ? '—' : p.areaCoverageAvailable ? 'Yes' : 'No';
       lines.push(
-        `| ${p.asOfDate} | ${sourceLabel} | ${p.publicationDate ?? '—'} | ${areaCoverage} |`,
+        `| ${p.asOfDate} | ${sourceLabel}${typeLabel} | ${p.publicationDate ?? '—'} | ${areaCoverage} |`,
       );
     }
 

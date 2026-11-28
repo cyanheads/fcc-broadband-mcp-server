@@ -13,7 +13,6 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
 import { BdcApiService } from '@/services/bdc-api/bdc-api-service.js';
-import type { BdcDownloadFile } from '@/services/bdc-api/types.js';
 
 const WITH_CREDENTIALS: ServerConfig = {
   bdcUsername: 'analyst@example.test',
@@ -55,7 +54,7 @@ const PUBLISHED_AS_OF_DATES = [
  * Stubs global fetch, routing by URL: /listAsOfDates answers with the published
  * date set, every download manifest URL answers with `files`.
  */
-function stubBdc(files: BdcDownloadFile[], asOfDates: string[] = PUBLISHED_AS_OF_DATES) {
+function stubBdc(files: unknown[], asOfDates: unknown[] = PUBLISHED_AS_OF_DATES) {
   const fetchMock = vi.fn((url: string, _init?: RequestInit) =>
     Promise.resolve(
       String(url).endsWith('/listAsOfDates') ? bdcResponse(asOfDates) : bdcResponse(files),
@@ -75,7 +74,7 @@ function recoveryHint(error: McpError): string {
   return (error.data as { recovery: { hint: string } }).recovery.hint;
 }
 
-const WA_FIXED: BdcDownloadFile = {
+const WA_FIXED = {
   file_id: 'file-wa',
   file_name: 'bdc_53_Cable_fixed_broadband_J24.zip',
   category: 'State',
@@ -90,7 +89,7 @@ const WA_FIXED: BdcDownloadFile = {
   as_of_date: PUBLISHED_DATE,
 };
 
-const NATIONAL_SUMMARY: BdcDownloadFile = {
+const NATIONAL_SUMMARY = {
   file_id: 'file-national',
   file_name: 'bdc_us_summary_J24.csv',
   category: 'Summary',
@@ -106,6 +105,74 @@ describe('BdcApiService.listDownloads', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+
+  it('normalizes an FCC GIS manifest row under its USPS state filter', async () => {
+    stubBdc([
+      {
+        file_id: 970177,
+        record_count: '18401',
+        category: 'Provider',
+        file_type: 'gis',
+        state_fips: '16',
+        state_name: 'Idaho',
+        file_name: 'bdc_16_360114_3G_mobile_broadband_h3_J24_04mar2025',
+      },
+    ]);
+    const result = await makeService().listDownloads(
+      { asOfDate: PUBLISHED_DATE, dataType: 'availability', state: 'ID', ...WHOLE_SET },
+      createMockContext(),
+    );
+    expect(result.files[0]).toMatchObject({
+      fileId: '970177',
+      recordCount: 18401,
+      stateFips: '16',
+      stateAbbr: 'ID',
+      downloadUrl:
+        'https://bdc.fcc.gov/api/public/map/downloads/downloadFile/availability/970177/1',
+    });
+  });
+
+  it('rejects a challenge-only date for availability before requesting a manifest', async () => {
+    const fetchMock = stubBdc(
+      [],
+      [
+        { as_of_date: PUBLISHED_DATE, data_type: 'availability' },
+        { as_of_date: '2025-02-28', data_type: 'challenge' },
+      ],
+    );
+    await expect(
+      makeService().listDownloads(
+        { asOfDate: '2025-02-28', dataType: 'availability', ...WHOLE_SET },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({
+      data: {
+        reason: 'invalid_as_of_date',
+        recovery: { hint: expect.stringContaining(`availability: ${PUBLISHED_DATE}`) },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { category: 'State' },
+    { technologyType: 'Fixed Broadband' },
+    { providerName: 'Comcast' },
+  ])('rejects incompatible challenge filters before querying: %j', async (filters) => {
+    const fetchMock = stubBdc([]);
+    await expect(
+      makeService().listDownloads(
+        { asOfDate: PUBLISHED_DATE, dataType: 'challenge', ...filters, ...WHOLE_SET },
+        createMockContext(),
+      ),
+    ).rejects.toMatchObject({
+      data: {
+        reason: 'invalid_download_filters',
+        recovery: { hint: expect.stringContaining('challenge') },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   describe('request shape', () => {
@@ -368,6 +435,32 @@ describe('BdcApiService.listDownloads', () => {
   });
 
   describe('as-of date membership', () => {
+    it('preserves caller cancellation when the date set is cached', async () => {
+      const fetchMock = stubBdc([WA_FIXED]);
+      const service = makeService();
+      const options = { asOfDate: PUBLISHED_DATE, dataType: 'availability', ...WHOLE_SET } as const;
+      await service.listDownloads(options, createMockContext());
+
+      const controller = new AbortController();
+      const canceled = new DOMException('Canceled', 'AbortError');
+      controller.abort(canceled);
+      await expect(
+        service.listDownloads(options, { ...createMockContext(), signal: controller.signal }),
+      ).rejects.toBe(canceled);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('classifies malformed upstream discovery data separately from an invalid caller date', async () => {
+      const fetchMock = stubBdc([], [{ as_of_date: '2024-02-30', data_type: 'availability' }]);
+      await expect(
+        makeService().listDownloads(
+          { asOfDate: PUBLISHED_DATE, dataType: 'availability', ...WHOLE_SET },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
     it('rejects a well-formed date the BDC API does not publish', async () => {
       const fetchMock = stubBdc([WA_FIXED]);
       const ctx = createMockContext();

@@ -3,46 +3,85 @@
  * @module services/bdc-api/types
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { AREA_TABLE_BY_DATE } from '../open-data/area-filing-periods.js';
 
 /** BDC API response envelope. */
-export interface BdcApiEnvelope<T> {
-  data: T;
-  message?: string;
-  result_count?: number;
-  status: string;
-  status_code: number;
-}
+export const bdcApiEnvelopeSchema = z.object({
+  data: z.unknown().optional(),
+  status: z.string().min(1),
+  status_code: z.int().min(100).max(599),
+});
 
-/** A filing date entry from /listAsOfDates. */
-export interface BdcAsOfDate {
-  as_of_date: string;
-  publication_date?: string;
-}
+/** Manifest types returned by /listAsOfDates. */
+export const BDC_DATA_TYPES = ['availability', 'challenge'] as const;
+export type BdcDataType = (typeof BDC_DATA_TYPES)[number];
 
-/** A file entry from /downloads/listAvailabilityData or /downloads/listChallengeData. */
-export interface BdcDownloadFile {
-  as_of_date?: string;
-  category?: string;
-  download_url?: string;
-  file_id?: string;
-  file_name?: string;
-  file_size?: number;
-  id?: string;
-  name?: string;
-  provider_id?: string;
-  provider_name?: string;
-  record_count?: number;
-  state_abbr?: string;
-  state_name?: string;
-  subcategory?: string;
-  technology_type?: string;
-  url?: string;
-}
+/** Manifest categories published by the FCC Public Data API. */
+export const AVAILABILITY_CATEGORIES = ['Summary', 'State', 'Provider'] as const;
+export const CHALLENGE_CATEGORIES = [
+  'Fabric Challenge - In Progress',
+  'Fabric Challenge - Resolved',
+  'Fixed Challenge - Cumulative',
+  'Fixed Challenge - In Progress',
+  'Fixed Challenge - Resolved',
+  'Mobile Challenge - In Progress',
+  'Mobile Challenge - Resolved',
+  'Mobile Verification - In Progress',
+  'Mobile Verification - Resolved',
+  'Mobile Audit - In Progress',
+  'Mobile Audit - Resolved',
+  'Fixed Verification - In Progress',
+  'Fixed Verification - Resolved',
+] as const;
+
+/** Typed dates and both legacy forms of /listAsOfDates. */
+export const bdcAsOfDatesSchema = z.array(
+  z.union([
+    z.iso.date(),
+    z.object({
+      as_of_date: z.iso.date(),
+      data_type: z.enum(BDC_DATA_TYPES).nullish(),
+      publication_date: z.string().nullish(),
+    }),
+  ]),
+);
+
+const fileId = z.union([z.string().min(1), z.int().nonnegative()]).transform(String);
+const count = z
+  .union([z.number(), z.string().regex(/^\d+$/).transform(Number)])
+  .pipe(z.int().nonnegative());
+
+/** Wire fields common to the availability and challenge manifests, including legacy aliases. */
+export const bdcDownloadFilesSchema = z.array(
+  z.object({
+    as_of_date: z.string().nullish(),
+    category: z.string().nullish(),
+    download_url: z.string().nullish(),
+    file_id: fileId.nullish(),
+    file_name: z.string().nullish(),
+    file_size: count.nullish(),
+    file_type: z.string().nullish(),
+    id: fileId.nullish(),
+    name: z.string().nullish(),
+    provider_name: z.string().nullish(),
+    record_count: count.nullish(),
+    state_abbr: z.string().nullish(),
+    state_fips: z
+      .string()
+      .regex(/^\d{2}$/)
+      .nullish(),
+    state_name: z.string().nullish(),
+    subcategory: z.string().nullish(),
+    technology_type: z.string().nullish(),
+    url: z.string().nullish(),
+  }),
+);
 
 /** Normalized filing period entry. */
 export interface FilingPeriod {
   asOfDate: string;
+  dataType?: BdcDataType;
   publicationDate?: string;
   source: 'form477' | 'bdc';
 }
@@ -58,6 +97,7 @@ export interface DownloadFile {
   providerName?: string;
   recordCount?: number;
   stateAbbr?: string;
+  stateFips?: string;
   stateName?: string;
   subcategory?: string;
   technologyType?: string;

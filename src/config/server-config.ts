@@ -24,11 +24,10 @@ const ServerConfigSchema = z.object({
   // Opt-in local SQLite mirror of the frozen Form 477 corpus. Off by default —
   // when disabled, every Form 477 tool behaves exactly as before (live Socrata).
   mirrorEnabled: z
-    .preprocess(
-      (v) =>
-        typeof v === 'string' ? ['1', 'true', 'yes', 'on'].includes(v.trim().toLowerCase()) : false,
-      z.boolean(),
-    )
+    .string()
+    .trim()
+    .pipe(z.stringbool())
+    .default(false)
     .describe(
       'Serve Form 477 queries from a local SQLite mirror when its coverage allows (bootstrap with `bun run mirror:init`). Default: false.',
     ),
@@ -40,6 +39,14 @@ const ServerConfigSchema = z.object({
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+
+/** Page schema policy, read during tool definition construction so tools/list advertises it. */
+export function getClampLimits(): boolean {
+  return parseEnvConfig(
+    z.object({ clampLimits: z.string().trim().pipe(z.stringbool()).default(true) }),
+    { clampLimits: 'FCC_CLAMP_LIMITS' },
+  ).clampLimits;
+}
 
 let _config: ServerConfig | undefined;
 

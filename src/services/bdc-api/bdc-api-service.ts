@@ -7,15 +7,25 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { serviceUnavailable, unauthorized, validationError } from '@cyanheads/mcp-ts-core/errors';
-import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
-import type { ServerConfig } from '@/config/server-config.js';
 import {
+  serializationError,
+  serviceUnavailable,
+  timeout,
+  unauthorized,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
+import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
+import { defaultIsTransient, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import type { ServerConfig } from '@/config/server-config.js';
+import { STATE_FIPS_TO_ABBR } from '../open-data/mirror/state-fips.js';
+import {
+  AVAILABILITY_CATEGORIES,
   BDC_FIRST_AS_OF_DATE,
-  type BdcApiEnvelope,
-  type BdcAsOfDate,
-  type BdcDownloadFile,
+  type BdcDataType,
+  bdcApiEnvelopeSchema,
+  bdcAsOfDatesSchema,
+  bdcDownloadFilesSchema,
+  CHALLENGE_CATEGORIES,
   type DownloadFile,
   type FilingPeriod,
   FORM477_PERIODS,
@@ -23,11 +33,12 @@ import {
 
 const BASE_URL = 'https://bdc.fcc.gov/api/public/map';
 const TIMEOUT_MS = 30_000;
+const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 /**
  * How long a fetched as-of-date set stays usable. BDC publishes a new as-of date
- * twice a year, so any short window is generous; the point is to keep the
- * membership check from doubling every `listDownloads` call against the API's
+ * for each release, and the memo keeps the membership check from doubling
+ * every `listDownloads` call against the API's
  * 10-calls-per-minute budget. Nothing about the set is tenant-specific — the
  * credentials are process-wide environment variables — so one memo per service
  * instance serves every caller.
@@ -36,6 +47,11 @@ const AS_OF_DATES_TTL_MS = 60 * 60 * 1000;
 
 /** How many published dates an `invalid_as_of_date` message names back. */
 const SUGGESTED_DATE_COUNT = 6;
+
+const categoriesByDataType = {
+  availability: new Set<string>(AVAILABILITY_CATEGORIES.map((category) => category.toLowerCase())),
+  challenge: new Set<string>(CHALLENGE_CATEGORIES.map((category) => category.toLowerCase())),
+};
 
 /** True when the string names a date the calendar actually has. */
 function isRealCalendarDate(value: string): boolean {
@@ -86,7 +102,7 @@ function assertWellFormedAsOfDate(asOfDate: string): void {
 
 export class BdcApiService {
   /** Memoized `/listAsOfDates` answer backing the as-of date membership check. */
-  private _asOfDates: { dates: string[]; expiresAt: number } | undefined;
+  private _asOfDates: { periods: FilingPeriod[]; expiresAt: number } | undefined;
 
   constructor(
     readonly config: AppConfig,
@@ -121,7 +137,7 @@ export class BdcApiService {
     };
   }
 
-  private fetchBdc<T>(url: string, ctx: Context): Promise<T> {
+  private fetchBdc(url: string, ctx: Context): Promise<unknown> {
     return withRetry(
       async () => {
         const controller = new AbortController();
@@ -130,30 +146,62 @@ export class BdcApiService {
           ? AbortSignal.any([ctx.signal, controller.signal])
           : controller.signal;
 
-        let response: Response;
+        let text: string;
         try {
-          response = await fetch(url, { signal, headers: this.getAuthHeaders() });
+          signal.throwIfAborted();
+          const response = await fetch(url, { signal, headers: this.getAuthHeaders() });
+          if (!response.ok) {
+            throw await httpErrorFromResponse(response, { service: 'FCC BDC API' });
+          }
+          text = await response.text();
+          signal.throwIfAborted();
+        } catch (error) {
+          ctx.signal?.throwIfAborted();
+          // A terminal HTTP status still applies if reading its diagnostic body timed out.
+          if (controller.signal.aborted && defaultIsTransient(error)) {
+            throw timeout(`FCC BDC request timed out after ${TIMEOUT_MS / 1000}s.`);
+          }
+          throw error;
         } finally {
           clearTimeout(timeoutId);
         }
 
-        if (!response.ok) {
-          throw await httpErrorFromResponse(response, { service: 'FCC BDC API' });
-        }
-
-        const text = await response.text();
         if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
           throw serviceUnavailable(
             'BDC API returned HTML — likely rate-limited or temporarily unavailable.',
           );
         }
-        const envelope: BdcApiEnvelope<T> = JSON.parse(text) as BdcApiEnvelope<T>;
-        if (envelope.status !== 'successful' && envelope.status_code !== 200) {
-          throw serviceUnavailable(`BDC API error: ${envelope.message ?? envelope.status}`, {
-            statusCode: envelope.status_code,
+        let payload: unknown;
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          throw serializationError('The FCC BDC API returned invalid JSON.', { retryable: false });
+        }
+        const envelope = bdcApiEnvelopeSchema.safeParse(payload);
+        if (!envelope.success) {
+          throw serializationError('The FCC BDC API returned an invalid response envelope.', {
+            retryable: false,
           });
         }
-        return envelope.data;
+        const { status, status_code: statusCode, data } = envelope.data;
+        if ((status === 'successful') !== (statusCode === 200)) {
+          throw serializationError('The FCC BDC API returned conflicting response statuses.', {
+            statusCode,
+            retryable: false,
+          });
+        }
+        if (status !== 'successful') {
+          throw serviceUnavailable(`The FCC BDC API reported status ${statusCode}.`, {
+            statusCode,
+            ...(!TRANSIENT_STATUSES.has(statusCode) && { retryable: false }),
+          });
+        }
+        if (!Array.isArray(data)) {
+          throw serializationError('The FCC BDC API returned an invalid data array.', {
+            retryable: false,
+          });
+        }
+        return data;
       },
       {
         operation: 'BdcApiService.fetchBdc',
@@ -163,26 +211,37 @@ export class BdcApiService {
     );
   }
 
-  /** Reads the as-of dates the BDC API publishes. Requires credentials. */
-  private fetchAsOfDates(ctx: Context): Promise<BdcAsOfDate[] | string[]> {
-    return this.fetchBdc<BdcAsOfDate[] | string[]>(`${BASE_URL}/listAsOfDates`, ctx);
-  }
-
   /**
    * The as-of dates BDC publishes, memoized for {@link AS_OF_DATES_TTL_MS}. The
    * credentialed `/listAsOfDates` endpoint is the only source for them, so this
    * is the one date check that cannot run ahead of the credentials gate.
    */
-  private async publishedAsOfDates(ctx: Context): Promise<string[]> {
+  private async publishedAsOfDates(ctx: Context): Promise<FilingPeriod[]> {
+    ctx.signal?.throwIfAborted();
     const now = Date.now();
     if (this._asOfDates && this._asOfDates.expiresAt > now) {
-      return this._asOfDates.dates;
+      return this._asOfDates.periods;
     }
 
-    const raw = await this.fetchAsOfDates(ctx);
-    const dates = raw.map((d) => (typeof d === 'string' ? d : d.as_of_date));
-    this._asOfDates = { dates, expiresAt: now + AS_OF_DATES_TTL_MS };
-    return dates;
+    const raw = await this.fetchBdc(`${BASE_URL}/listAsOfDates`, ctx);
+    const dates = bdcAsOfDatesSchema.safeParse(raw);
+    if (!dates.success) {
+      throw serviceUnavailable('The FCC BDC API returned an invalid filing period list.', {
+        retryable: false,
+      });
+    }
+    const periods: FilingPeriod[] = dates.data.map((date) =>
+      typeof date === 'string'
+        ? { asOfDate: date, source: 'bdc' }
+        : {
+            asOfDate: date.as_of_date,
+            source: 'bdc',
+            ...(date.data_type && { dataType: date.data_type }),
+            ...(date.publication_date && { publicationDate: date.publication_date }),
+          },
+    );
+    this._asOfDates = { periods, expiresAt: now + AS_OF_DATES_TTL_MS };
+    return periods;
   }
 
   /**
@@ -195,20 +254,7 @@ export class BdcApiService {
       return periods;
     }
 
-    const bdcDates = await this.fetchAsOfDates(ctx);
-
-    const bdcPeriods: FilingPeriod[] = bdcDates.map((d) => {
-      if (typeof d === 'string') {
-        return { asOfDate: d, source: 'bdc' as const };
-      }
-      return {
-        asOfDate: d.as_of_date,
-        source: 'bdc' as const,
-        ...(d.publication_date && { publicationDate: d.publication_date }),
-      };
-    });
-
-    return [...periods, ...bdcPeriods];
+    return [...periods, ...(await this.publishedAsOfDates(ctx))];
   }
 
   /**
@@ -222,7 +268,7 @@ export class BdcApiService {
   async listDownloads(
     options: {
       asOfDate: string;
-      dataType: 'availability' | 'challenge';
+      dataType: BdcDataType;
       category?: string;
       technologyType?: string;
       state?: string;
@@ -235,78 +281,112 @@ export class BdcApiService {
     assertWellFormedAsOfDate(options.asOfDate);
     this.requireCredentials();
 
+    const { asOfDate, dataType, category, technologyType, providerName } = options;
+    if (
+      (category && !categoriesByDataType[dataType].has(category.toLowerCase())) ||
+      (dataType === 'challenge' && (technologyType !== undefined || providerName))
+    ) {
+      throw validationError(`The supplied filters are incompatible with data_type "${dataType}".`, {
+        reason: 'invalid_download_filters',
+        dataType,
+        recovery: {
+          hint: 'For challenge data, use a challenge category and/or state. For availability data, use Summary, State, or Provider; technology and provider filters are available for availability data only.',
+        },
+      });
+    }
+
     const published = await this.publishedAsOfDates(ctx);
-    if (!published.includes(options.asOfDate)) {
-      const recent = [...published]
+    const sameDate = published.filter((period) => period.asOfDate === asOfDate);
+    const typedOnDate = sameDate.filter((period) => period.dataType !== undefined);
+    const matches = typedOnDate.length
+      ? typedOnDate.some((period) => period.dataType === dataType)
+      : sameDate.length > 0;
+    if (!matches) {
+      const recent = [
+        ...new Set(
+          published
+            .filter((period) => !period.dataType || period.dataType === dataType)
+            .map((period) => period.asOfDate),
+        ),
+      ]
         .sort((a, b) => b.localeCompare(a))
         .slice(0, SUGGESTED_DATE_COUNT);
+      const otherType = typedOnDate[0]?.dataType;
+      const availableFor = otherType ? ` The FCC publishes ${asOfDate} for ${otherType}.` : '';
+      const examples = recent.length
+        ? `Published dates for ${dataType}: ${recent.join(', ')}. `
+        : '';
       throw validationError(
-        `as_of_date "${options.asOfDate}" is not one of the ${published.length} as-of dates the BDC API publishes.`,
+        `as_of_date "${asOfDate}" is not published for data_type "${dataType}".${availableFor}`,
         {
           reason: 'invalid_as_of_date',
-          asOfDate: options.asOfDate,
+          asOfDate,
+          dataType,
           recovery: {
-            hint: `Published BDC as-of dates include ${recent.join(', ')}. Call fcc_list_filing_periods with include_bdc=true for the full set.`,
+            hint: `${examples}Call fcc_list_filing_periods with include_bdc=true for the full list of date and data type pairs.`,
           },
         },
       );
     }
 
     const endpoint =
-      options.dataType === 'availability'
-        ? `/downloads/listAvailabilityData/${options.asOfDate}`
-        : `/downloads/listChallengeData/${options.asOfDate}`;
+      dataType === 'availability'
+        ? `/downloads/listAvailabilityData/${asOfDate}`
+        : `/downloads/listChallengeData/${asOfDate}`;
 
     const url = `${BASE_URL}${endpoint}`;
-    const files = await this.fetchBdc<BdcDownloadFile[]>(url, ctx);
+    const raw = await this.fetchBdc(url, ctx);
+    const files = bdcDownloadFilesSchema.safeParse(raw);
+    if (!files.success) {
+      throw serviceUnavailable('The FCC BDC API returned an invalid download manifest.', {
+        retryable: false,
+      });
+    }
+    const categoryFilter = category?.toLowerCase();
+    const technologyFilter = technologyType?.toLowerCase();
+    const stateFilter = options.state?.toUpperCase();
+    const providerFilter = providerName?.toLowerCase();
+    const filtered = [];
+    for (const file of files.data) {
+      if (categoryFilter && file.category?.toLowerCase() !== categoryFilter) continue;
+      if (technologyFilter && !file.technology_type?.toLowerCase().includes(technologyFilter)) {
+        continue;
+      }
+      const stateAbbr = (file.state_fips && STATE_FIPS_TO_ABBR[file.state_fips]) || file.state_abbr;
+      if (stateFilter && stateAbbr?.toUpperCase() !== stateFilter) continue;
+      if (providerFilter && !file.provider_name?.toLowerCase().includes(providerFilter)) continue;
+      filtered.push({ file, stateAbbr });
+    }
 
-    let filtered = files;
-
-    if (options.category) {
-      const cat = options.category;
-      filtered = filtered.filter((f) => f.category?.toLowerCase() === cat.toLowerCase());
-    }
-    if (options.technologyType) {
-      const tech = options.technologyType;
-      filtered = filtered.filter((f) =>
-        f.technology_type?.toLowerCase().includes(tech.toLowerCase()),
-      );
-    }
-    if (options.state) {
-      const st = options.state;
-      filtered = filtered.filter((f) => f.state_abbr?.toUpperCase() === st.toUpperCase());
-    }
-    if (options.providerName) {
-      const search = options.providerName.toLowerCase();
-      filtered = filtered.filter((f) => f.provider_name?.toLowerCase().includes(search));
-    }
-
-    /*
-     * The window is cut here, over the manifest the one upstream call already
-     * returned. Whether the BDC download endpoints accept paging parameters of
-     * their own is not established — the response envelope carries result_count
-     * but no cursor or offset field, and the Public Data API specification is not
-     * publicly retrievable — so nothing here assumes upstream paging. If it turns
-     * out to exist, the page window moves into the request and `total` comes off
-     * result_count; callers see the same shape either way.
-     */
+    // The FCC manifest endpoints return full lists. Page after applying all filters.
     const page = filtered.slice(options.offset, options.offset + options.limit);
 
     return {
-      files: page.map((f) => ({
-        fileId: f.file_id ?? f.id ?? '',
-        fileName: f.file_name ?? f.name ?? '',
-        category: f.category ?? '',
-        ...(f.subcategory && { subcategory: f.subcategory }),
-        ...(f.technology_type && { technologyType: f.technology_type }),
-        ...(f.state_name && { stateName: f.state_name }),
-        ...(f.state_abbr && { stateAbbr: f.state_abbr }),
-        ...(f.provider_name && { providerName: f.provider_name }),
-        ...(f.file_size !== undefined && { fileSizeBytes: f.file_size }),
-        ...(f.record_count !== undefined && { recordCount: f.record_count }),
-        downloadUrl: f.download_url ?? f.url ?? '',
-        asOfDate: f.as_of_date ?? options.asOfDate,
-      })),
+      files: page.map(({ file: f, stateAbbr }) => {
+        const fileId = f.file_id ?? f.id ?? '';
+        const fileType = f.file_type === 'gis' ? '/1' : '';
+        const downloadUrl =
+          f.download_url ??
+          f.url ??
+          (fileId
+            ? `${BASE_URL}/downloads/downloadFile/${dataType}/${encodeURIComponent(fileId)}${fileType}`
+            : '');
+        return {
+          fileId,
+          fileName: f.file_name ?? f.name ?? '',
+          category: f.category ?? '',
+          ...(f.subcategory && { subcategory: f.subcategory }),
+          ...(f.technology_type && { technologyType: f.technology_type }),
+          ...(f.state_name && { stateName: f.state_name }),
+          ...(stateAbbr && { stateAbbr }),
+          ...(f.state_fips && { stateFips: f.state_fips }),
+          ...(f.provider_name && { providerName: f.provider_name }),
+          ...(f.file_size != null && { fileSizeBytes: f.file_size }),
+          ...(f.record_count != null && { recordCount: f.record_count }),
+          downloadUrl,
+          asOfDate: f.as_of_date ?? asOfDate,
+        };
+      }),
       total: filtered.length,
     };
   }

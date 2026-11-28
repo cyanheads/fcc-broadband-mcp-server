@@ -111,7 +111,7 @@ describe('geographySummaryResource', () => {
     ['cd', '0101'],
     ['place', '0107000'],
     ['cbsa', '13820'],
-    ['tribal', 'T010'],
+    ['tribal', '2430R'],
   ])('accepts valid geography type "%s" with a well-shaped id', async (geoType, geoId) => {
     const ctx = createMockContext();
     const result = await geographySummaryResource.handler({ type: geoType, id: geoId }, ctx);
@@ -136,6 +136,17 @@ describe('geographySummaryResource', () => {
    * an agent cannot tell apart from a geography that genuinely has no coverage.
    */
   describe('GEOID validation', () => {
+    it('separates malformed tribal GEOIDs from well-formed IDs without Area Table rows', async () => {
+      const ctx = createMockContext();
+      await expect(
+        geographySummaryResource.handler({ type: 'tribal', id: '2430r' }, ctx),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+      expect(mockGetAreaSegments).not.toHaveBeenCalled();
+      mockGetAreaSegments.mockResolvedValue([]);
+      await expect(
+        geographySummaryResource.handler({ type: 'tribal', id: '9999R' }, ctx),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.NotFound });
+    });
     it.each([
       ['state', '0601'],
       ['county', '06'],
@@ -299,7 +310,7 @@ describe('geographySummaryResource', () => {
     };
     mockGetAreaSegments.mockResolvedValue([tribalSeg]);
     const ctx = createMockContext();
-    const result = await geographySummaryResource.handler({ type: 'tribal', id: '123' }, ctx);
+    const result = await geographySummaryResource.handler({ type: 'tribal', id: '2430R' }, ctx);
     expect(result.segments[0]!.urbanRural).toBe('R');
     expect(result.segments[0]!.tribal).toBe('T');
   });

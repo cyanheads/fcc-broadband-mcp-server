@@ -40,6 +40,7 @@
         "FCC_BDC_USERNAME": "${user_config.FCC_BDC_USERNAME}",
         "FCC_BDC_HASH_VALUE": "${user_config.FCC_BDC_HASH_VALUE}",
         "FCC_OPENDATA_APP_TOKEN": "${user_config.FCC_OPENDATA_APP_TOKEN}",
+        "FCC_CLAMP_LIMITS": "${user_config.FCC_CLAMP_LIMITS}",
         "FCC_MIRROR_ENABLED": "${user_config.FCC_MIRROR_ENABLED}",
         "FCC_MIRROR_PATH": "${user_config.FCC_MIRROR_PATH}"
       }
@@ -65,6 +66,12 @@
       "description": "Socrata app token for FCC Open Data. Increases rate limits; not required.",
       "sensitive": true,
       "default": ""
+    },
+    "FCC_CLAMP_LIMITS": {
+      "type": "string",
+      "title": "Clamp Page Limits",
+      "description": "Serve an oversized page request at the tool cap. Set false for strict page limits.",
+      "default": "true"
     },
     "FCC_MIRROR_ENABLED": {
       "type": "string",

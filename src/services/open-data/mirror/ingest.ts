@@ -4,7 +4,7 @@
  * `$limit=50000`/`$offset`, `$order=:id` for stable paging) into the SQLite
  * stores via the framework's sync runner.
  *
- * The corpus is frozen (June 2021 was the last Form 477 filing period), so
+ * The corpus is frozen (June 2021 is the latest Form 477 snapshot served here), so
  * there is no refresh loop — ingest is init-only. Ingest units are state-scoped:
  * each state drains the deployment table (by `stateabbr`) and the state-embedded
  * area rows (GEOID prefix range), then is marked covered exactly once. Full mode
@@ -21,10 +21,18 @@ import {
   type MirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
-import { DATASET_IDS } from '../types.js';
+import { DATASET_IDS, UPLOAD_SPEED_TIER_COLUMNS } from '../types.js';
 import { parseCsv } from './csv.js';
+import { providerAliasKey, repairProviderAliases } from './provider-alias-repair.js';
 import { ALL_STATE_FIPS, isStateFips, prefixUpperBound, STATE_FIPS_TO_ABBR } from './state-fips.js';
-import { type Form477Stores, FULL_SCOPE, isCovered, markCovered, stateScope } from './stores.js';
+import {
+  type Form477Stores,
+  FULL_SCOPE,
+  isCovered,
+  markCovered,
+  pendingCoverageRepairs,
+  stateScope,
+} from './stores.js';
 
 const BASE_URL = 'https://opendata.fcc.gov/resource';
 const PAGE_SIZE = 50_000;
@@ -38,7 +46,7 @@ const DEPLOYMENT_SELECT =
   ':id as sid,blockcode,provider_id,providername,holdingcompanyname,hoconum,stateabbr,techcode,maxaddown,maxadup,consumer,business,frn,dbaname';
 const AREA_SELECT =
   ':id as sid,type,id,tech,speed,urban_rural,tribal_non,has_0,has_1,has_2,has_3more';
-const PROVIDER_SUMMARY_SELECT = ':id as sid,hoconum,tech,d_1,d_2,d_3,d_4,d_5,d_6,d_7,d_8';
+const PROVIDER_SUMMARY_SELECT = `:id as sid,hoconum,tech,d_1,d_2,d_3,d_4,d_5,d_6,d_7,d_8,${UPLOAD_SPEED_TIER_COLUMNS.join(',')}`;
 const GEOGRAPHY_SELECT = ':id as sid,geoid,type,name';
 
 /** Options shared by every ingest entry point. */
@@ -78,6 +86,7 @@ function fetchCsvPage(
   url.searchParams.set('$limit', String(PAGE_SIZE));
   url.searchParams.set('$offset', String(params.offset));
   if (options.appToken) url.searchParams.set('$$app_token', options.appToken);
+  const columns = params.select.replace(':id as sid', 'sid').split(',');
 
   return withRetry(
     async () => {
@@ -87,7 +96,7 @@ function fetchCsvPage(
       if (!response.ok) {
         throw new Error(`FCC Open Data returned ${response.status} for ${datasetId} export.`);
       }
-      return parseCsv(await response.text());
+      return parseCsv(await response.text(), columns);
     },
     {
       operation: 'Form477MirrorIngest.fetchCsvPage',
@@ -98,11 +107,13 @@ function fetchCsvPage(
 }
 
 /** Resume offset from a persisted cursor, honored only when the scope matches. */
-function resumeOffset(cursor: string | undefined, scope: string): number {
+function resumeOffset(cursor: string | undefined, scope: string, repair: boolean): number {
   if (!cursor) return 0;
   try {
-    const parsed = JSON.parse(cursor) as { scope?: string; offset?: number };
-    if (parsed.scope === scope && typeof parsed.offset === 'number') return parsed.offset;
+    const parsed = JSON.parse(cursor) as { scope?: string; offset?: number; repair?: true };
+    if (parsed.scope === scope && typeof parsed.offset === 'number' && (!repair || parsed.repair)) {
+      return parsed.offset;
+    }
   } catch {
     // Unparseable cursor from an older layout — start the scope from zero.
   }
@@ -134,15 +145,16 @@ async function* pagedCsv(
   where: string,
   cursor: string | undefined,
   options: IngestOptions,
+  repair = false,
 ): AsyncGenerator<{ rows: Record<string, string>[]; cursor: string }> {
-  let offset = resumeOffset(cursor, scope);
+  let offset = resumeOffset(cursor, scope, repair);
   const delayMs = options.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
   for (;;) {
     options.signal?.throwIfAborted();
     const rows = await fetchCsvPage(datasetId, { select, where, offset }, options);
     offset += rows.length;
     options.log?.info?.('Fetched page', { datasetId, scope, offset, pageRows: rows.length });
-    yield { rows, cursor: JSON.stringify({ scope, offset }) };
+    yield { rows, cursor: JSON.stringify({ scope, offset, ...(repair ? { repair } : {}) }) };
     if (rows.length < PAGE_SIZE) return;
     await sleep(delayMs, options.signal);
   }
@@ -156,14 +168,26 @@ function dimCombos(rows: Record<string, string>[]): MirrorRow[] {
     if (!hoconum) continue;
     const stateabbr = r.stateabbr ?? '';
     const techcode = r.techcode ?? '';
-    const combo = `${hoconum}|${stateabbr}|${techcode}`;
+    const holdingcompanyname = r.holdingcompanyname ?? '';
+    const consumer = r.consumer === '1' ? '1' : '';
+    const business = r.business === '1' ? '1' : '';
+    const combo = providerAliasKey(
+      hoconum,
+      stateabbr,
+      techcode,
+      holdingcompanyname,
+      consumer,
+      business,
+    );
     if (!combos.has(combo)) {
       combos.set(combo, {
         combo,
         hoconum,
-        holdingcompanyname: r.holdingcompanyname ?? '',
+        holdingcompanyname,
         stateabbr,
         techcode,
+        consumer,
+        business,
       });
     }
   }
@@ -199,6 +223,7 @@ async function runDeploymentState(
   stores: Form477Stores,
   fips: string,
   options: IngestOptions,
+  repair: boolean,
 ): Promise<void> {
   const abbr = STATE_FIPS_TO_ABBR[fips] as string;
   const scope = stateScope(fips);
@@ -214,9 +239,11 @@ async function runDeploymentState(
         `stateabbr='${abbr}'`,
         cursor,
         options,
+        repair,
       )) {
+        const records = page.rows.map(mapDeploymentRow);
         await stores.providerDim.applyBatch(dimCombos(page.rows), []);
-        yield { records: page.rows.map(mapDeploymentRow), cursor: page.cursor };
+        yield { records, cursor: page.cursor };
       }
     },
   });
@@ -228,6 +255,7 @@ async function runAreaScope(
   stores: Form477Stores,
   scope: string,
   options: IngestOptions,
+  repair = false,
 ): Promise<void> {
   const where =
     scope === NATIONAL_AREA_SCOPE
@@ -248,6 +276,7 @@ async function runAreaScope(
         where,
         cursor,
         options,
+        repair,
       )) {
         yield {
           records: page.rows.map((r) => ({
@@ -329,6 +358,9 @@ export async function runMirrorInit(options: MirrorInitOptions): Promise<MirrorI
       throw new Error(`Unknown state FIPS "${fips}". Valid codes: ${ALL_STATE_FIPS.join(', ')}.`);
     }
   }
+  options.signal?.throwIfAborted();
+  const repairs = await pendingCoverageRepairs(stores.deployment);
+  await repairProviderAliases(stores, options.log, options.signal);
 
   await runSmallTable(
     stores.geography,
@@ -360,6 +392,7 @@ export async function runMirrorInit(options: MirrorInitOptions): Promise<MirrorI
       d_6: r.d_6 ?? '',
       d_7: r.d_7 ?? '',
       d_8: r.d_8 ?? '',
+      ...Object.fromEntries(UPLOAD_SPEED_TIER_COLUMNS.map((column) => [column, r[column] ?? ''])),
     }),
     options,
   );
@@ -373,8 +406,9 @@ export async function runMirrorInit(options: MirrorInitOptions): Promise<MirrorI
       continue;
     }
     options.log?.info?.('Ingesting state', { fips, abbr: STATE_FIPS_TO_ABBR[fips] });
-    await runDeploymentState(stores, fips, options);
-    await runAreaScope(stores, stateScope(fips), options);
+    const repair = repairs.has(stateScope(fips));
+    await runDeploymentState(stores, fips, options, repair);
+    await runAreaScope(stores, stateScope(fips), options, repair);
     // Coverage mark: once per state, only after both tables fully drained.
     await markCovered(stores.deployment, stateScope(fips));
     statesIngested.push(fips);

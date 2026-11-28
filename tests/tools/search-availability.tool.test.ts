@@ -58,6 +58,60 @@ describe('searchAvailabilityTool', () => {
     expect(providers[0]).not.toHaveProperty('dbaName');
   });
 
+  it('labels the speed basis for business-only and dual-market filings', async () => {
+    mockGetDeploymentByBlock.mockResolvedValue([
+      {
+        ...MOCK_PROVIDER,
+        providerId: '75890',
+        consumer: false,
+        business: true,
+        maxDownloadMbps: 0,
+        maxUploadMbps: 0,
+      },
+      {
+        ...MOCK_PROVIDER,
+        providerId: '75896',
+        business: true,
+        maxDownloadMbps: 940,
+        maxUploadMbps: 940,
+      },
+    ]);
+    const result = await runToolContract(searchAvailabilityTool, {
+      block_fips: '530330081002024',
+      consumer: false,
+    });
+    expect(result.structuredContent).toMatchObject({
+      providers: [
+        { providerId: '75890', speedBasis: 'not_reported', maxDownloadMbps: 0, maxUploadMbps: 0 },
+        { providerId: '75896', speedBasis: 'consumer', maxDownloadMbps: 940, maxUploadMbps: 940 },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('speed not reported (business-only offering)');
+    expect(text).toContain('940 Mbps down / 940 Mbps up');
+  });
+
+  it.each([
+    ['130152', 'Different filed name', 1],
+    ['130079', 'Comcast', 2],
+  ])(
+    'counts company %s filed as %s by its number',
+    async (hoconum, holdingCompanyName, expected) => {
+      mockGetDeploymentByBlock.mockResolvedValue([
+        MOCK_PROVIDER,
+        { ...MOCK_PROVIDER, hoconum, holdingCompanyName },
+      ]);
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: '530330081002024',
+      });
+      expect(result.structuredContent).toMatchObject({
+        totalProviders: expected,
+        providers: [{ hoconum: '130152' }, { hoconum, holdingCompanyName }],
+      });
+      expect(JSON.stringify(result.content)).toContain(`Distinct Providers:** ${expected}`);
+    },
+  );
+
   it('returns the filing number, FRN, and DBA through both response surfaces', async () => {
     expect(searchAvailabilityTool.output.shape.providers.element.shape.providerId.description).toBe(
       'FCC-assigned Form 477 filing number.',
@@ -110,7 +164,11 @@ describe('searchAvailabilityTool', () => {
       const rendered = JSON.stringify(result.content);
       expect(rendered).toContain('Tech filter:** 50');
       expect(rendered).toContain('Min speed:** 100');
-      expect(rendered).toContain(consumer ? 'Consumer only' : 'Business only');
+      expect(rendered).toContain(
+        consumer
+          ? 'Consumer service (includes dual-market filings)'
+          : 'Business service (includes dual-market filings)',
+      );
     },
   );
 
@@ -197,10 +255,11 @@ describe('searchAvailabilityTool', () => {
         {
           ...MOCK_PROVIDER,
           techLabel: 'Cable modem (DOCSIS 1, 1.1, 2.0)',
+          speedBasis: 'consumer' as const,
         },
       ],
       totalProviders: 1,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = searchAvailabilityTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -295,7 +354,7 @@ describe('searchAvailabilityTool', () => {
       blockFips: '530330081021016',
       providers: [],
       totalProviders: 0,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = searchAvailabilityTool.format!(output);
     const text = (blocks[0] as { text: string }).text;

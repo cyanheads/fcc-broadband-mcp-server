@@ -14,7 +14,7 @@
  */
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import type { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -119,5 +119,140 @@ describe('upstream error redaction', () => {
     );
 
     expect(error.message).toContain('FCC Geo API');
+  });
+});
+
+describe('FCC response boundaries', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const listBdc = (signal?: AbortSignal) =>
+    new BdcApiService(config, storage, serverConfig).listFilingPeriods(
+      { includeBdc: true },
+      createMockContext(signal ? { signal } : undefined),
+    );
+  const getName = (signal?: AbortSignal) =>
+    new OpenDataService(config, storage, serverConfig).getGeographyName(
+      'state',
+      '53',
+      createMockContext(signal ? { signal } : undefined),
+    );
+
+  it.each([
+    `{${BDC_HASH}`,
+    'null',
+    '{}',
+    JSON.stringify({ status: 'failed', status_code: 200, data: ['2024-06-30'] }),
+    JSON.stringify({ status: 'successful', status_code: 503, data: ['2024-06-30'] }),
+    JSON.stringify({ status: 'successful', status_code: 200, data: null }),
+  ])('rejects malformed BDC responses after one read (%s)', async (body) => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => new Response(body));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = listBdc().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+    expect(error).toMatchObject({ code: JsonRpcErrorCode.SerializationError });
+    expect(JSON.stringify(error)).not.toContain(BDC_HASH);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 400, attempts: 1 },
+    { status: 503, attempts: 4 },
+  ])('uses the BDC failure status $status to decide retries', async ({ status, attempts }) => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () =>
+      Response.json({ status: 'failed', status_code: status, message: BDC_HASH }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = rejection(listBdc);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+    expect(error.data).toMatchObject({ statusCode: status });
+    expect(error.message).not.toContain(BDC_HASH);
+    expect(fetchMock).toHaveBeenCalledTimes(attempts);
+  });
+
+  it.each([
+    { service: 'BDC', call: listBdc, status: 200 },
+    { service: 'BDC', call: listBdc, status: 403 },
+    { service: 'BDC', call: listBdc, status: 503 },
+    { service: 'Open Data', call: getName, status: 200 },
+    { service: 'Open Data', call: getName, status: 403 },
+    { service: 'Open Data', call: getName, status: 503 },
+  ])('enforces the deadline after $service HTTP $status headers', async ({ call, status }) => {
+    vi.useFakeTimers();
+    const abort = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const signal = init?.signal;
+          signal?.addEventListener(
+            'abort',
+            () => {
+              abort();
+              controller.error(signal.reason);
+            },
+            { once: true },
+          );
+          setTimeout(() => {
+            if (!signal?.aborted) controller.close();
+          }, 31_000);
+        },
+      });
+      return new Response(body, { status });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = call().catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({
+      code: status === 403 ? JsonRpcErrorCode.Forbidden : JsonRpcErrorCode.Timeout,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(status === 403 ? 1 : 4);
+    expect(abort).toHaveBeenCalledTimes(status === 403 ? 1 : 4);
+  });
+
+  it.each([
+    { service: 'BDC', call: listBdc },
+    { service: 'Open Data', call: getName },
+  ])('propagates caller cancellation during the $service error body read', async ({ call }) => {
+    const caller = new AbortController();
+    const cancellation = new DOMException('Caller cancelled', 'AbortError');
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          caller.abort(cancellation);
+          controller.error(init?.signal?.reason);
+        },
+      });
+      return new Response(body, { status: 503 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(call(caller.signal)).rejects.toBe(cancellation);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('marks invalid JSON in an optional Open Data lookup as unavailable after one read', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => new Response('{'));
+    vi.stubGlobal('fetch', fetchMock);
+    const unavailable = new Set<string>();
+    const pending = new OpenDataService(config, storage, serverConfig).getProviderNames(
+      ['130317'],
+      createMockContext(),
+      unavailable,
+    );
+
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual(new Map());
+    expect([...unavailable]).toEqual(['130317']);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });

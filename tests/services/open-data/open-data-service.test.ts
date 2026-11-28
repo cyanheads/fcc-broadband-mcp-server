@@ -35,6 +35,30 @@ function makeService(mirror?: Form477Mirror): OpenDataService {
 }
 
 describe('OpenDataService sparse upstream records', () => {
+  it('retains successful name batches and marks failed IDs', async () => {
+    const ids = Array.from({ length: 101 }, (_, i) => String(i).padStart(5, '0'));
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const where = new URL(String(input)).searchParams.get('$where')!;
+      if (where.includes("'00050'")) return new Response('unavailable', { status: 403 });
+      if (where.includes("'00100'"))
+        return Response.json([{ geoid: '00100', name: 'Last county' }]);
+      return Response.json([{ geoid: '00000', name: 'First county' }]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const ctx = createMockContext();
+    const unavailableIds = new Set<string>();
+    const names = await makeService().getGeographyNames('county', ids, ctx, undefined, {
+      callerSignal: ctx.signal,
+      unavailableIds,
+    });
+    expect(names).toEqual(
+      new Map([
+        ['00000', 'First county'],
+        ['00100', 'Last county'],
+      ]),
+    );
+    expect([...unavailableIds]).toEqual(ids.slice(50, 100));
+  });
   it('maps FCC registration and doing-business-as fields as distinct strings', async () => {
     vi.stubGlobal(
       'fetch',
@@ -601,8 +625,40 @@ describe('OpenDataService', () => {
       const where = new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$where');
       // Apostrophes are doubled so the fragment cannot terminate the literal.
       expect(where).toBe(
-        "upper(holdingcompanyname) LIKE upper('%O''Hara%') AND stateabbr='WA' AND techcode IN ('50','60')",
+        "contains(upper(holdingcompanyname),'O''HARA') AND stateabbr='WA' AND techcode IN ('50','60')",
       );
+    });
+
+    it('escapes live wildcard characters and omits blank name filters', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
+      vi.stubGlobal('fetch', fetchMock);
+      for (const nameSearch of ['%', '_', 'AT&T', '   ']) {
+        await makeService().searchProviders({ nameSearch }, createMockContext());
+      }
+      expect(fetchMock.mock.calls.map(([url]) => new URL(url).searchParams.get('$where'))).toEqual([
+        "contains(upper(holdingcompanyname),'\\%')",
+        "contains(upper(holdingcompanyname),'\\_')",
+        "contains(upper(holdingcompanyname),'AT&T')",
+        null,
+      ]);
+    });
+
+    it('applies county and market on the same live row before the raw cap', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
+      vi.stubGlobal('fetch', fetchMock);
+      await makeService().searchProviders(
+        {
+          countyFips: '28115',
+          market: 'consumer',
+          techCodes: ['50'],
+        },
+        createMockContext(),
+      );
+      const params = new URL(fetchMock.mock.calls[0]?.[0]).searchParams;
+      expect(params.get('$where')).toBe(
+        "techcode IN ('50') AND blockcode >= '28115' AND blockcode < '28116' AND consumer='1'",
+      );
+      expect(Number(params.get('$limit'))).toBeGreaterThan(200);
     });
 
     it('omits $where entirely for an unfiltered search', async () => {
@@ -1026,22 +1082,46 @@ describe('OpenDataService', () => {
       expect(names.size).toBe(1);
     });
 
-    it('keeps the rest of the page when one lookup fails', async () => {
+    it('keeps resolved names and distinguishes unavailable hoconums from unmatched ones', async () => {
       const fetchMock = vi.fn((url: string) => {
         const where = new URL(url).searchParams.get('$where') ?? '';
         if (where.includes('130152')) {
           return Promise.resolve(new Response('bad request', { status: 400 }));
         }
+        if (where.includes('999999')) return Promise.resolve(Response.json([]));
         return Promise.resolve(
           jsonResponse('[{"hoconum":"130317","holdingcompanyname":"Comcast"}]'),
         );
       });
       vi.stubGlobal('fetch', fetchMock);
 
-      const names = await makeService().getProviderNames(['130317', '130152'], createMockContext());
+      const unavailableIds = new Set<string>();
+      const names = await makeService().getProviderNames(
+        ['130317', '130152', '999999'],
+        createMockContext(),
+        unavailableIds,
+      );
 
       expect(names.get('130317')).toBe('Comcast');
       expect(names.has('130152')).toBe(false);
+      expect(names.has('999999')).toBe(false);
+      expect([...unavailableIds]).toEqual(['130152']);
+    });
+
+    it('propagates cancellation during a name read', async () => {
+      const controller = new AbortController();
+      const error = new DOMException('Cancelled by caller', 'AbortError');
+      const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+        controller.abort(error);
+        init?.signal?.throwIfAborted();
+        return Response.json([]);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const pending = makeService().getProviderNames(
+        ['130317'],
+        createMockContext({ signal: controller.signal }),
+      );
+      await expect(pending).rejects.toBe(error);
     });
 
     it('issues no request for an empty list', async () => {
@@ -1069,6 +1149,32 @@ describe('OpenDataService', () => {
   });
 
   describe('getAreaStatsByType raw scan', () => {
+    it('discloses missing 2018 titles and surfaces required membership lookup failure', async () => {
+      const options = {
+        ...NATIONWIDE_SCAN,
+        asOfDate: '2018-12-31' as const,
+        geographyType: 'cbsa',
+        cbsaState: 'TX',
+      };
+      const fetchMock = vi.fn<typeof fetch>(async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes('v5vt-e7vw')) {
+          expect(url.searchParams.get('$where')).toContain("year='2018'");
+          return Response.json([{ geoid: '26420', name: 'Houston-The Woodlands-Sugar Land, TX' }]);
+        }
+        expect(url.searchParams.get('$where')).not.toContain('id LIKE');
+        return Response.json([areaRow('37770', 'R'), areaRow('26420', 'R')]);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const service = makeService();
+      const ctx = createMockContext();
+      const result = await service.getAreaStatsByType(options, ctx);
+      expect(result.stats.map(({ id }) => id)).toEqual(['26420']);
+      expect(result.cbsaMembership?.unresolvedIds).toEqual(['37770']);
+      fetchMock.mockResolvedValueOnce(Response.json([areaRow('26420', 'R')]));
+      fetchMock.mockResolvedValueOnce(new Response('lookup unavailable', { status: 403 }));
+      await expect(service.getAreaStatsByType(options, ctx)).rejects.toThrow();
+    });
     it('aggregates every page of a 6,262-row scan with two segments per county', async () => {
       // 3,131 counties × an R and a U segment — the live nationwide county
       // count, and well past the 5,000-row cap the tool used to impose.
@@ -1206,6 +1312,22 @@ describe('OpenDataService', () => {
       expect(summary?.speedTierPopulation.d_1).not.toBe(357886183);
     });
 
+    it('takes upload population only from the national all-technology row', async () => {
+      vi.stubGlobal(
+        'fetch',
+        providerFetch({
+          nameRows: [{ hoconum: '130079', holdingcompanyname: 'Radiate Holdings, LP' }],
+          summaryRows: [
+            { tech: '30', u_4: '123', u_5: '456' },
+            { tech: 'all', d_5: '8952853', u_4: '8952835', u_5: '3056565' },
+          ],
+        }),
+      );
+      const summary = await makeService().getProviderSummary('130079', createMockContext());
+      expect(summary?.speedTierPopulation.d_5).toBe(8952853);
+      expect(summary).toMatchObject({ uploadSpeedTierPopulation: { u_4: 8952835, u_5: 3056565 } });
+    });
+
     it('excludes the adsl roll-up a DSL-heavy provider reports, not just all and cable', async () => {
       vi.stubGlobal(
         'fetch',
@@ -1246,6 +1368,7 @@ describe('OpenDataService', () => {
       expect(summary?.holdingCompanyName).toBe('Zayo Group, LLC');
       expect(summary?.techCodes).toEqual([]);
       expect(summary?.speedTierPopulation).toEqual({});
+      expect(summary?.uploadSpeedTierPopulation).toEqual({});
     });
 
     it('applies the same roll-up split to mirror-served rows', async () => {

@@ -66,6 +66,10 @@ it('reports the parsed credentials even if the raw environment changes after sta
   const result = await runToolContract(listFilingPeriodsTool, { include_bdc: false });
   expect(result.structuredContent).toMatchObject({ hasBdcCredentials: true, bdcCount: 0 });
   expect(listFilingPeriodsTool.output.parse(result.structuredContent).dataNote).toContain(
+    'bulk downloads only',
+  );
+  expect(JSON.stringify(result.content)).toContain('bulk downloads only');
+  expect(listFilingPeriodsTool.output.parse(result.structuredContent).dataNote).toContain(
     'fcc_list_downloads',
   );
   expect(result.content).toEqual(

@@ -16,12 +16,14 @@
  */
 
 import type { QueryFilter, SqlValue } from '@cyanheads/mcp-ts-core/mirror';
-import type {
-  ProviderFootprint,
-  RawAreaRow,
-  RawDeploymentRow,
-  RawProviderRow,
-  RawProviderSummaryRow,
+import {
+  type ProviderFootprint,
+  type ProviderSearchFilters,
+  type RawAreaRow,
+  type RawDeploymentRow,
+  type RawProviderRow,
+  type RawProviderSummaryRow,
+  UPLOAD_SPEED_TIER_COLUMNS,
 } from '../types.js';
 import { isStateFips, prefixUpperBound, typeEmbedsState } from './state-fips.js';
 import {
@@ -30,9 +32,10 @@ import {
   type Form477Stores,
   FULL_SCOPE,
   isCovered,
-  MAX_PROVIDER_SEARCH_ROWS,
   MAX_PROVIDER_SUMMARY_ROWS,
   MAX_SCAN_ROWS,
+  providerAliasesReady,
+  providerSummaryUploadReady,
   stateScope,
 } from './stores.js';
 
@@ -58,17 +61,6 @@ function compact<T extends Record<string, string | undefined>>(
 /** Unresolved legacy rows carry the source ID required to look up provider identity. */
 export interface MirroredDeploymentRow extends RawDeploymentRow {
   unresolvedIdentitySid?: string;
-}
-
-/**
- * Translate a substring name search into an FTS5 phrase-prefix expression
- * (`"comc"* "cable"*`, implicit AND). Token-prefix matching, not arbitrary
- * substring — the practical equivalent for provider-name lookups.
- */
-export function ftsPrefixQuery(input: string): string | undefined {
-  const tokens = input.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  if (tokens.length === 0) return;
-  return tokens.map((t) => `"${t.replaceAll('"', '""')}"*`).join(' ');
 }
 
 export class Form477Mirror {
@@ -275,39 +267,65 @@ export class Form477Mirror {
     return { rows: rows.map(toRawAreaRow), total };
   }
 
-  async searchProviders(options: {
-    nameSearch?: string;
-    state?: string;
-    techCodes?: string[];
-    rowLimit: number;
-    signal?: AbortSignal;
-  }): Promise<RawProviderRow[] | undefined> {
+  async searchProviders(
+    options: ProviderSearchFilters & {
+      rowLimit: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<RawProviderRow[] | undefined> {
     if (!(await this.#fullCorpus())) return;
+    const name = options.nameSearch?.trim() ? options.nameSearch.toUpperCase() : undefined;
+    if (options.countyFips) {
+      const handle = await this.#stores.deployment.raw();
+      options.signal?.throwIfAborted();
+      const conditions = ['blockcode >= ?', 'blockcode < ?', "hoconum <> ''"];
+      const values = [options.countyFips, prefixUpperBound(options.countyFips)];
+      if (options.state) {
+        conditions.push('stateabbr = ?');
+        values.push(options.state);
+      }
+      if (options.techCodes?.length) {
+        conditions.push(`techcode IN (${options.techCodes.map(() => '?').join(',')})`);
+        values.push(...options.techCodes);
+      }
+      if (options.market) conditions.push(`${options.market} = '1'`);
+      const rows = handle
+        .prepare<RawProviderRow>(`
+        SELECT DISTINCT hoconum, holdingcompanyname
+        FROM deployment WHERE ${conditions.join(' AND ')}
+        ORDER BY hoconum, holdingcompanyname
+      `)
+        .all(...values);
+      return name ? rows.filter((r) => r.holdingcompanyname?.toUpperCase().includes(name)) : rows;
+    }
+    if ((name || options.market) && !(await providerAliasesReady(this.#stores))) return;
     const filters: QueryFilter[] = [];
     if (options.state) filters.push({ column: 'stateabbr', op: 'eq', value: options.state });
     if (options.techCodes?.length) {
       filters.push({ column: 'techcode', op: 'in', value: options.techCodes });
     }
-    const match = options.nameSearch ? ftsPrefixQuery(options.nameSearch) : undefined;
+    if (options.market) filters.push({ column: options.market, op: 'eq', value: '1' });
     const records: RawProviderRow[] = [];
     for (let offset = 0; ; offset += options.rowLimit) {
       options.signal?.throwIfAborted();
       const { rows, total } = await this.#stores.providerDim.query({
-        ...(match ? { match } : {}),
         filters,
         limit: options.rowLimit,
         offset,
         sort: { column: 'combo', direction: 'asc' },
       });
+      options.signal?.throwIfAborted();
       records.push(
-        ...rows.map((r) =>
-          compact({
-            hoconum: str(r.hoconum),
-            holdingcompanyname: str(r.holdingcompanyname),
-            stateabbr: str(r.stateabbr),
-            techcode: str(r.techcode),
-          }),
-        ),
+        ...rows
+          .filter((r) => !name || str(r.holdingcompanyname)?.toUpperCase().includes(name))
+          .map((r) =>
+            compact({
+              hoconum: str(r.hoconum),
+              holdingcompanyname: str(r.holdingcompanyname),
+              stateabbr: str(r.stateabbr),
+              techcode: str(r.techcode),
+            }),
+          ),
       );
       if (offset + rows.length >= total) break;
     }
@@ -318,8 +336,7 @@ export class Form477Mirror {
    * Every state and technology each holding company filed under, one indexed
    * `hoconum` lookup at a time. {@link searchProviders} filters dimension rows,
    * so their states and technologies are a subset of each company's footprint — this reads the whole
-   * footprint per company instead. A company spans at most a few hundred
-   * state × technology combinations, well inside the store's row ceiling.
+   * footprint per company instead. DISTINCT collapses aliases and market variants.
    *
    * Every requested hoconum gets an entry; a company with no dimension rows
    * gets an empty footprint rather than being left out of the map.
@@ -329,12 +346,12 @@ export class Form477Mirror {
   ): Promise<Map<string, ProviderFootprint> | undefined> {
     if (!(await this.#fullCorpus())) return;
     const footprints = new Map<string, ProviderFootprint>();
+    const handle = await this.#stores.providerDim.raw();
+    const query = handle.prepare<{ stateabbr: SqlValue; techcode: SqlValue }>(
+      'SELECT DISTINCT stateabbr, techcode FROM provider_dim WHERE hoconum = ?',
+    );
     for (const hoconum of hoconums) {
-      const { rows } = await this.#stores.providerDim.query({
-        filters: [{ column: 'hoconum', op: 'eq', value: hoconum }],
-        limit: MAX_PROVIDER_SEARCH_ROWS,
-        offset: 0,
-      });
+      const rows = query.all(hoconum);
       const states = new Set<string>();
       const techs = new Set<string>();
       for (const r of rows) {
@@ -368,6 +385,7 @@ export class Form477Mirror {
       offset: 0,
     });
     if (dim.rows.length === 0) return null;
+    if (!(await providerSummaryUploadReady(this.#stores.providerSummary))) return;
     const holdingCompanyName = str(dim.rows[0]?.holdingcompanyname) ?? '';
     const summary = await this.#stores.providerSummary.query({
       filters: [{ column: 'hoconum', op: 'eq', value: hoconum }],
@@ -386,6 +404,7 @@ export class Form477Mirror {
         d_8: str(r.d_8),
         hoconum: str(r.hoconum),
         tech: str(r.tech),
+        ...Object.fromEntries(UPLOAD_SPEED_TIER_COLUMNS.map((column) => [column, str(r[column])])),
       }),
     );
     return { holdingCompanyName, summaryRows };

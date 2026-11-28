@@ -68,10 +68,12 @@ describe('getCoverageSummaryTool', () => {
     });
     expect(result.structuredContent).toMatchObject({ techFilter: 'acfow' });
     expect(result.structuredContent).toMatchObject({
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     });
     expect(JSON.stringify(result.content)).toContain('acfow');
-    expect(JSON.stringify(result.content)).toContain('June 2021 (last Form 477 filing period)');
+    expect(JSON.stringify(result.content)).toContain(
+      'June 2021 (latest Form 477 snapshot served here)',
+    );
     expect(mockGetAreaSegments).toHaveBeenCalledTimes(1);
     expect(mockGetAreaSegments).toHaveBeenCalledWith(
       expect.objectContaining({ techFilter: 'acfow' }),
@@ -520,14 +522,21 @@ describe('getCoverageSummaryTool', () => {
     expect(mockGetAreaSegments).toHaveBeenCalled();
   });
 
-  it('leaves tribal geography_id unvalidated', async () => {
+  it('rejects malformed tribal GEOIDs and accepts four digits followed by R or T', async () => {
+    const invalid = await runToolContract(getCoverageSummaryTool, {
+      geography_type: 'tribal',
+      geography_id: 'Seattle',
+    });
+    expect(invalid.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_geography_id_shape' } },
+    });
     const ctx = createMockContext({ errors: getCoverageSummaryTool.errors });
     const input = getCoverageSummaryTool.input.parse({
       geography_type: 'tribal',
-      geography_id: 'T010',
+      geography_id: '2430R',
     });
     const result = await getCoverageSummaryTool.handler(input, ctx);
-    expect(result.geography.id).toBe('T010');
+    expect(result.geography.id).toBe('2430R');
     expect(mockGetAreaSegments).toHaveBeenCalled();
   });
 
@@ -587,7 +596,7 @@ describe('getCoverageSummaryTool', () => {
           unservedPct: 50,
         },
       ],
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = getCoverageSummaryTool.format!(output);
     const text = (blocks[0] as { text: string }).text;

@@ -15,6 +15,7 @@ import {
   AREA_TECH_DESCRIPTION,
   AREA_TECH_FILTERS,
 } from '@/services/open-data/area-filters.js';
+import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
 
@@ -38,7 +39,7 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
       .string()
       .optional()
       .describe(
-        'FIPS GEOID for the geography. State: 2-digit (e.g., "06" for California). County: 5-digit (e.g., "06037" for LA County). Congressional district: 4-digit state+district (e.g., "0601"). CBSA: 5-digit code. Place: 7-digit state+place (e.g., "0644000"). Omit for nation-level queries.',
+        'GEOID for the geography. State: 2 digits. County and CBSA: 5 digits. Congressional district: 4 digits. Place: 7 digits. Tribal: four digits followed by uppercase R or T (e.g., "2430R"). Find IDs by name with fcc_search_geographies. Omit for nation-level queries.',
       ),
     tech_filter: z.enum(AREA_TECH_FILTERS).default('acfow').describe(AREA_TECH_DESCRIPTION),
     speed_down: z
@@ -126,9 +127,7 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
     notice: z
       .string()
       .optional()
-      .describe(
-        'Explains an empty requested population segment after confirming geography rows exist.',
-      ),
+      .describe('Explains empty population segments or omitted geography names.'),
     appliedFilters: z
       .object({
         geographyType: z.string().describe('Geographic aggregation level queried.'),
@@ -169,7 +168,7 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No Area Table rows exist for the geography at the requested technology and speed, including the unfiltered confirmation of an empty demographic selection.',
       recovery:
-        'Use fcc_search_geographies with type state, county, cd, place, cbsa, or tribal to discover GEOIDs by name. State=2 digits, county=5, congressional district=4, place=7, CBSA=5; tribal uses a BIA area ID, and nation omits geography_id.',
+        'Use fcc_search_geographies with type state, county, cd, place, cbsa, or tribal to discover GEOIDs by name.',
     },
     {
       reason: 'invalid_geography_combo',
@@ -181,9 +180,8 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
     {
       reason: 'invalid_geography_id_shape',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'geography_id digit count does not match the geography_type (state=2, county=5, cd=4, cbsa=5, place=7).',
-      recovery:
-        'Use the digit count the geography_type expects: state=2, county=5, cd=4, cbsa=5, place=7. A 5-digit county FIPS starts with its 2-digit state prefix.',
+      when: 'geography_id does not match the shape required by geography_type.',
+      recovery: 'Find a GEOID for this type by name with fcc_search_geographies.',
     },
   ],
 
@@ -231,6 +229,8 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
       techFilter: input.tech_filter,
       speedDown: input.speed_down,
     } satisfies Parameters<typeof service.getAreaSegments>[0];
+    const geographyId = input.geography_type === 'nation' ? '0' : (input.geography_id ?? '');
+    const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
     try {
       const [{ segments, confirmedEmptySegment }, geoName] = await Promise.all([
         service
@@ -252,24 +252,19 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
             const unfiltered = await service.getAreaSegments(areaQuery, requestCtx);
             return { segments, confirmedEmptySegment: unfiltered.length > 0 };
           }),
-        service
-          .getGeographyName(
-            input.geography_type,
-            input.geography_id ?? '0',
-            requestCtx,
-            input.as_of_date,
-          )
-          .catch((error: unknown) => {
-            if (
-              ctx.signal.aborted ||
-              (!deadline.signal.aborted && error instanceof Error && error.name === 'AbortError')
-            )
-              throw error;
-            return;
-          }),
+        readOptionalNames(
+          () =>
+            service.getGeographyName(
+              input.geography_type,
+              geographyId,
+              requestCtx,
+              input.as_of_date,
+            ),
+          [geographyId],
+          availability,
+          requestCtx.signal,
+        ),
       ]);
-
-      const geographyId = input.geography_type === 'nation' ? '0' : (input.geography_id ?? '');
 
       if (segments.length === 0 && !confirmedEmptySegment) {
         throw ctx.fail(
@@ -277,11 +272,17 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
           `No area data found for geography type="${input.geography_type}", id="${geographyId}". Check the FIPS code format or try a different geography type.`,
         );
       }
+      const notices = geographyNameNotices(
+        [geographyId],
+        new Map(geoName ? [[geographyId, geoName]] : []),
+        availability.unavailableIds,
+      );
       if (confirmedEmptySegment) {
-        ctx.enrich.notice(
+        notices.unshift(
           `No population rows match urban_rural_filter="${input.urban_rural_filter}" and tribal_filter="${input.tribal_filter}" in this geography at tech_filter="${input.tech_filter}" and speed_down="${input.speed_down}". Unfiltered geography rows were confirmed; the requested segment has zero population and an empty breakdown.`,
         );
       }
+      if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
       // Aggregate totals across all segments
       let totalNoCoverage = 0;

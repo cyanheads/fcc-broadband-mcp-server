@@ -50,6 +50,8 @@ describe('providersListResource', () => {
       expect(result.count).toBe(3);
       expect(result.total).toBe(2223);
       expect(result.nextOffset).toBe(3);
+      expect(result.notice).toContain('national all-technology population');
+      expect(result.notice).toContain('full mirror');
       expect(result.notice).toContain('1–3 of 2223');
       expect(result.notice).toContain('fcc-broadband://providers/list/3');
     });
@@ -69,7 +71,11 @@ describe('providersListResource', () => {
       const ctx = createMockContext();
       await providersListResource.handler(params('0'), ctx);
 
-      expect(mockGetProviderNames).toHaveBeenCalledWith(['130152', '130317', '200001'], ctx);
+      expect(mockGetProviderNames).toHaveBeenCalledWith(
+        ['130152', '130317', '200001'],
+        ctx,
+        expect.any(Set),
+      );
     });
 
     it('omits nextOffset on the last page', async () => {
@@ -125,6 +131,22 @@ describe('providersListResource', () => {
   });
 
   describe('name resolution', () => {
+    it('discloses unavailable and unmatched hoconums alongside resolved names', async () => {
+      mockGetProviderNames.mockImplementation(async (_ids, _ctx, unavailableIds: Set<string>) => {
+        unavailableIds.add('130152');
+        return new Map([['130317', 'Comcast Corporation']]);
+      });
+      const result = await providersListResource.handler(params('0'), createMockContext());
+      expect(result.providers).toMatchObject([
+        { hoconum: '130152' },
+        { hoconum: '130317', holdingCompanyName: 'Comcast Corporation' },
+        { hoconum: '200001' },
+      ]);
+      expect(result.notice).toContain('returned no name for these holding company numbers: 200001');
+      expect(result.notice).toContain(
+        'name lookup was unavailable for holding company numbers 130152',
+      );
+    });
     it('omits holdingCompanyName for a hoconum the lookup could not resolve', async () => {
       mockGetProviderNames.mockResolvedValue(new Map([['130317', 'Comcast Corporation']]));
       const ctx = createMockContext();

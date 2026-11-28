@@ -1,13 +1,11 @@
 /**
  * @fileoverview Unit tests for the mirror's pure helpers: the RFC 4180 CSV
- * parser used on Socrata export pages, the GEOID prefix → range upper bound,
- * and the FTS5 phrase-prefix translation for provider name search.
+ * parser used on Socrata export pages and the GEOID prefix → range upper bound.
  * @module tests/services/open-data/mirror-helpers.test
  */
 
 import { describe, expect, it } from 'vitest';
 import { parseCsv } from '@/services/open-data/mirror/csv.js';
-import { ftsPrefixQuery } from '@/services/open-data/mirror/form477-mirror.js';
 import { prefixUpperBound, STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
 
 describe('Form 477 USPS membership', () => {
@@ -83,17 +81,5 @@ describe('prefixUpperBound', () => {
     expect(inRange('12001', '11')).toBe(false);
     expect(inRange('0950000', '09')).toBe(true);
     expect(inRange('10001', '09')).toBe(false);
-  });
-});
-
-describe('ftsPrefixQuery', () => {
-  it('translates tokens to quoted phrase-prefix terms', () => {
-    expect(ftsPrefixQuery('Comcast')).toBe('"Comcast"*');
-    expect(ftsPrefixQuery('comcast cable')).toBe('"comcast"* "cable"*');
-  });
-
-  it('strips punctuation and returns undefined for token-less input', () => {
-    expect(ftsPrefixQuery('AT&T, Inc.')).toBe('"AT"* "T"* "Inc"*');
-    expect(ftsPrefixQuery('%%%')).toBeUndefined();
   });
 });

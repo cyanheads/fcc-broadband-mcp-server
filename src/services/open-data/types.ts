@@ -20,7 +20,7 @@ export const DATASET_IDS = {
 /**
  * Expected FIPS GEOID digit length per geography type. Single source for the
  * shape rules so the tools sharing geoidShapeError cannot drift. `nation` (no
- * ID) and `tribal` (heterogeneous BIA area IDs) are deliberately absent.
+ * ID) and `tribal` (a letter suffix) have no digit-only shape.
  */
 const GEOID_DIGIT_LENGTHS: Record<string, number> = {
   state: 2,
@@ -33,10 +33,14 @@ const GEOID_DIGIT_LENGTHS: Record<string, number> = {
 /**
  * Validates a GEOID's shape against its geography type. Returns a targeted,
  * correction-bearing message on mismatch, or undefined when the shape is valid
- * or the type has no shape rule (`nation`, `tribal`). Does not verify the
+ * or the type has no shape rule (`nation`). Does not verify the
  * GEOID exists — existence stays an upstream lookup concern.
  */
 export function geoidShapeError(geographyType: string, geographyId: string): string | undefined {
+  if (geographyType === 'tribal') {
+    if (/^\d{4}[RT]$/.test(geographyId)) return;
+    return `geography_id "${geographyId}" must be four digits followed by uppercase R or T for geography_type="tribal". Find a tribal GEOID by name with fcc_search_geographies.`;
+  }
   const expected = GEOID_DIGIT_LENGTHS[geographyType];
   if (expected === undefined) return;
   if (geographyId.length === expected && /^\d+$/.test(geographyId)) return;
@@ -90,11 +94,11 @@ export interface RawProviderRow {
 
 /**
  * Raw row from the provider summary table (yd9y-6jqe) — one row per holding
- * company × technology, `d_1`–`d_8` carrying the population covered at each
- * download speed tier. The table has no holding-company name column; resolve
+ * company × technology, with marginal population counts by download and upload
+ * speed. The table has no holding-company name column; resolve
  * names from the deployment table.
  */
-export interface RawProviderSummaryRow {
+export interface RawProviderSummaryRow extends Partial<Record<ProviderUploadTierColumn, string>> {
   d_1?: string;
   d_2?: string;
   d_3?: string;
@@ -181,6 +185,7 @@ export interface AreaStats {
  * the complete set.
  */
 export interface AreaScanResult {
+  cbsaMembership?: { names: Map<string, string>; unresolvedIds: string[] };
   scanRowCap: number;
   scanTruncated: boolean;
   stats: AreaStats[];
@@ -210,6 +215,15 @@ export interface AreaSegment {
 export interface ProviderFootprint {
   states: string[];
   techs: string[];
+}
+
+/** Filing-level predicates applied before grouping deployments by holding company. */
+export interface ProviderSearchFilters {
+  countyFips?: string;
+  market?: 'consumer' | 'business';
+  nameSearch?: string;
+  state?: string;
+  techCodes?: string[];
 }
 
 /**
@@ -311,3 +325,24 @@ export const SPEED_TIER_LABELS: Record<string, string> = {
   d_7: '500 Mbps',
   d_8: '1000 Mbps',
 };
+
+/** Upload thresholds as published in the FCC provider summary column descriptions. */
+export const UPLOAD_SPEED_TIER_LABELS = {
+  u_1: '0.2 Mbps or any',
+  u_2: '1 Mbps',
+  u_3: '3 Mbps',
+  u_4: '10 Mbps',
+  u_5: '25 Mbps',
+  u_6: '100 Mbps',
+  u_7: '250 Mbps',
+  u_8: '500 Mbps',
+  u_9: '1000 Mbps',
+} as const;
+
+/** The FCC provider summary's upload population fields. */
+type ProviderUploadTierColumn = keyof typeof UPLOAD_SPEED_TIER_LABELS;
+
+/** Upload population fields in FCC threshold order. */
+export const UPLOAD_SPEED_TIER_COLUMNS = Object.keys(
+  UPLOAD_SPEED_TIER_LABELS,
+) as ProviderUploadTierColumn[];

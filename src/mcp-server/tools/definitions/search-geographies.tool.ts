@@ -5,8 +5,13 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { GEOGRAPHY_TYPES } from '@/services/open-data/types.js';
+import { pageLimit } from '../page-limit.js';
 
-export const searchGeographiesTool = tool('fcc_search_geographies', {
+const TOOL_NAME = 'fcc_search_geographies';
+// 12,500 real lookup rows serialize to about 944 kB in structuredContent.
+const page = pageLimit(TOOL_NAME, 12_500, 20);
+
+export const searchGeographiesTool = tool(TOOL_NAME, {
   title: 'Search Geographies',
   description:
     'Find states, counties, congressional districts (cd), census places, CBSAs (metro areas), and tribal areas by case-insensitive literal name substring in the 2021 FCC geography lookup. Keep ambiguous matches distinct and choose the geography_type and geography_id to pass to fcc_get_coverage_summary. Include a location qualifier in name to narrow results; names do not establish exhaustive state membership. Always queries live FCC Open Data, even with the Form 477 mirror enabled, and needs no BDC credentials. Follow nextOffset until absent; no total match count is computed.',
@@ -25,13 +30,7 @@ export const searchGeographiesTool = tool('fcc_search_geographies', {
       .describe(
         'Limit to state, county, cd, place, cbsa, or tribal; omit or leave blank to search all six.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .default(20)
-      .describe('Maximum matches per page (1–100), default 20.'),
+    limit: page.input,
     offset: z
       .number()
       .int()
@@ -68,30 +67,34 @@ export const searchGeographiesTool = tool('fcc_search_geographies', {
     notice: z
       .string()
       .optional()
-      .describe('Empty-page guidance or notice that more matches remain.'),
+      .describe('Page-size adjustment, empty-page guidance, or how to continue.'),
   },
   async handler(input, ctx) {
+    const { limit, notice } = page.apply(input.limit, ctx);
     const result = await getOpenDataService().searchGeographies(
       {
         name: input.name,
         ...(input.geography_type && { geographyType: input.geography_type }),
-        limit: input.limit,
+        limit,
         offset: input.offset,
       },
       ctx,
     );
     if (result.geographies.length === 0) {
-      ctx.enrich.notice(
+      const guidance =
         input.offset > 0
           ? 'No matches on this page. The offset may be past the end; restart at offset 0 or shorten the name fragment.'
-          : 'No geographies matched. Try a shorter name fragment or remove geography_type.',
-      );
+          : 'No geographies matched. Try a shorter name fragment or remove geography_type.';
+      ctx.enrich.notice(notice ? `${notice} ${guidance}` : guidance);
     } else if (result.nextOffset !== undefined) {
+      const guidance = `This page reached limit ${limit}; more matches remain. Repeat with offset=${result.nextOffset}.`;
       ctx.enrich.truncated({
         shown: result.geographies.length,
-        cap: input.limit,
-        guidance: `This page reached limit ${input.limit}; more matches remain. Repeat with offset=${result.nextOffset}.`,
+        cap: limit,
+        guidance: notice ? `${notice} ${guidance}` : guidance,
       });
+    } else if (notice) {
+      ctx.enrich.notice(notice);
     }
     return {
       ...result,

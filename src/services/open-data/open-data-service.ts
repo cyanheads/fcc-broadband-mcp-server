@@ -22,7 +22,9 @@ import {
   LATEST_AREA_FILING_DATE,
 } from './area-filing-periods.js';
 import { Form477Mirror, type MirroredDeploymentRow } from './mirror/form477-mirror.js';
+import { prefixUpperBound } from './mirror/state-fips.js';
 import { MAX_PROVIDER_SEARCH_ROWS, MAX_SCAN_ROWS } from './mirror/stores.js';
+import { type NameAvailability, readOptionalNames } from './name-lookup.js';
 import {
   type AreaScanResult,
   type AreaSegment,
@@ -33,18 +35,30 @@ import {
   type GeographySearchResult,
   PROVIDER_SUMMARY_ROLLUP_TECHS,
   type ProviderFootprint,
+  type ProviderSearchFilters,
   type ProviderSearchResult,
   type RawAreaRow,
   type RawDeploymentRow,
   type RawGeographyRow,
   type RawProviderRow,
   type RawProviderSummaryRow,
+  UPLOAD_SPEED_TIER_COLUMNS,
 } from './types.js';
 
 const BASE_URL = 'https://opendata.fcc.gov/resource';
 const TIMEOUT_MS = 30_000;
 const DEFAULT_LIMIT = 1000;
 const MAX_LIMIT = 50000;
+
+/** Escape literal characters in a case-insensitive Socrata contains predicate. */
+function soqlContainsFragment(fragment: string): string {
+  return fragment
+    .toUpperCase()
+    .replaceAll('\\', '\\\\')
+    .replaceAll('%', '\\%')
+    .replaceAll('_', '\\_')
+    .replaceAll("'", "''");
+}
 
 /**
  * Exact-ID FCC queries usually finish in under a second but can take over six.
@@ -202,6 +216,20 @@ function nationalSpeedTiers(rows: RawProviderSummaryRow[]): Record<string, numbe
   return tiers;
 }
 
+/** Upload distribution from the same FCC national all-technology roll-up. */
+function nationalUploadSpeedTiers(rows: RawProviderSummaryRow[]): Record<string, number> {
+  const rollup = rows.find((row) => row.tech === 'all');
+  if (!rollup) return {};
+  const tiers: Record<string, number> = {};
+  for (const tier of UPLOAD_SPEED_TIER_COLUMNS) {
+    const population = rollup[tier];
+    if (population !== undefined && /^\d+$/.test(population)) {
+      tiers[tier] = Number(population);
+    }
+  }
+  return tiers;
+}
+
 /** The individual technology codes behind a provider's summary rows, roll-ups excluded. */
 function technologyCodes(rows: RawProviderSummaryRow[]): string[] {
   const codes = rows
@@ -316,12 +344,18 @@ export class OpenDataService {
           ? AbortSignal.any([ctx.signal, controller.signal])
           : controller.signal;
 
-        let response: Response;
+        let text: string;
         try {
-          response = await fetch(url, { signal });
+          signal.throwIfAborted();
+          const response = await fetch(url, { signal });
+          if (!response.ok) {
+            throw await httpErrorFromResponse(response, { service: 'FCC Open Data' });
+          }
+          text = await response.text();
+          signal.throwIfAborted();
         } catch (error) {
-          // Deadline abort (our controller, not client cancellation) — classify.
-          if (controller.signal.aborted && !ctx.signal?.aborted) {
+          ctx.signal?.throwIfAborted();
+          if (controller.signal.aborted && defaultIsTransient(error)) {
             throw (
               opts?.timeoutError?.() ??
               new McpError(
@@ -337,17 +371,16 @@ export class OpenDataService {
           clearTimeout(timeoutId);
         }
 
-        if (!response.ok) {
-          throw await httpErrorFromResponse(response, { service: 'FCC Open Data' });
-        }
-
-        const text = await response.text();
         if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
           throw serviceUnavailable(
             'FCC Open Data returned HTML — likely rate-limited or temporarily unavailable.',
           );
         }
-        return JSON.parse(text) as T[];
+        try {
+          return JSON.parse(text) as T[];
+        } catch {
+          throw serializationError('FCC Open Data returned invalid JSON.', { retryable: false });
+        }
       },
       {
         operation: 'OpenDataService.fetchJson',
@@ -696,6 +729,7 @@ export class OpenDataService {
       speedDown: string;
       urbanRuralFilter?: 'all' | 'R' | 'U';
       stateFipsPrefix?: string;
+      cbsaState?: string;
     },
     ctx: Context,
   ): Promise<AreaScanResult> {
@@ -748,8 +782,44 @@ export class OpenDataService {
       });
     }
 
+    let stats = Array.from(accumulateAreaRows(rows).values());
+    let cbsaMembership: AreaScanResult['cbsaMembership'];
+    if (options.cbsaState) {
+      const lookup = await this.fetchPagesUpTo<RawGeographyRow>(
+        DATASET_IDS.GEOGRAPHY_LOOKUP,
+        {
+          $where: `year='${asOfDate.slice(0, 4)}' AND type='cbsa'`,
+          $select: 'geoid,name',
+          $group: 'geoid,name',
+          $order: 'geoid,name',
+        },
+        ctx,
+        MAX_LIMIT,
+      );
+      if (lookup.truncated) {
+        throw serviceUnavailable(
+          'FCC CBSA membership lookup did not return the complete filing-year index.',
+        );
+      }
+      const titles = new Map(lookup.rows.map((row) => [row.geoid, row.name]));
+      const names = new Map<string, string>();
+      const unresolvedIds: string[] = [];
+      for (const { id } of stats) {
+        const title = titles.get(id);
+        const suffix = title?.match(/,\s*([A-Z]{2}(?:-[A-Z]{2})*)$/)?.[1];
+        if (title && suffix) {
+          if (suffix.split('-').includes(options.cbsaState)) names.set(id, title);
+        } else {
+          unresolvedIds.push(id);
+        }
+      }
+      stats = stats.filter(({ id }) => names.has(id));
+      cbsaMembership = { names, unresolvedIds: unresolvedIds.sort() };
+    }
+
     return {
-      stats: Array.from(accumulateAreaRows(rows).values()),
+      stats,
+      ...(cbsaMembership && { cbsaMembership }),
       scanTruncated,
       scanRowCap: MAX_AREA_SCAN_ROWS,
     };
@@ -818,7 +888,7 @@ export class OpenDataService {
    *
    * The live query carries no `$group`: aggregating the deployment table is
    * bounded by how many rows match before grouping, not by how narrow the
-   * `$where` looks, and a `LIKE '%fragment%'` on `holdingcompanyname` cannot
+   * `$where` looks, and a substring search on `holdingcompanyname` cannot
    * use an index at all — so no combination of name, state, and technology
    * filters keeps it inside the 30s budget (measured 2026-08-13: `'%Tele%'`
    * grouped by hoconum took 45s, `'%Comcast%'` 44s, and the four-column group
@@ -826,8 +896,7 @@ export class OpenDataService {
    * second). What that costs is completeness, and `scanTruncated` is how the
    * caller learns of it: a bounded window of raw rows cannot see every matching
    * holding company, and the true match count needs the grouping that does not
-   * work. The mirror path stays complete — its FTS5 index over the
-   * holding-company name reaches every match.
+   * work. The mirror reads all matching filing combinations.
    *
    * The window decides *which* companies come back and nothing else. Every
    * attribute of a returned company is resolved from the whole corpus by
@@ -837,10 +906,7 @@ export class OpenDataService {
    * company's footprint understates it without saying so.
    */
   async searchProviders(
-    options: {
-      nameSearch?: string;
-      state?: string;
-      techCodes?: string[];
+    options: ProviderSearchFilters & {
       limit?: number;
       offset?: number;
     },
@@ -857,9 +923,10 @@ export class OpenDataService {
       const mirrored = rows !== undefined;
       if (!rows) {
         const conditions: string[] = [];
-        if (options.nameSearch) {
-          const escaped = options.nameSearch.replace(/'/g, "''");
-          conditions.push(`upper(holdingcompanyname) LIKE upper('%${escaped}%')`);
+        if (options.nameSearch?.trim()) {
+          conditions.push(
+            `contains(upper(holdingcompanyname),'${soqlContainsFragment(options.nameSearch)}')`,
+          );
         }
         if (options.state) {
           conditions.push(`stateabbr='${options.state}'`);
@@ -868,6 +935,12 @@ export class OpenDataService {
           const techList = options.techCodes.map((t) => `'${t}'`).join(',');
           conditions.push(`techcode IN (${techList})`);
         }
+        if (options.countyFips) {
+          conditions.push(
+            `blockcode >= '${options.countyFips}' AND blockcode < '${prefixUpperBound(options.countyFips)}'`,
+          );
+        }
+        if (options.market) conditions.push(`${options.market}='1'`);
 
         // Identity only: the state and technology columns are filtered on but not
         // selected, since the footprint pass supersedes anything read off them.
@@ -953,6 +1026,7 @@ export class OpenDataService {
     holdingCompanyName: string;
     techCodes: string[];
     speedTierPopulation: Record<string, number>;
+    uploadSpeedTierPopulation: Record<string, number>;
   } | null> {
     const fromMirror = await this.fromMirror(ctx, 'provider-summary', (m) =>
       m.providerSummary(hoconum),
@@ -964,6 +1038,7 @@ export class OpenDataService {
         holdingCompanyName: fromMirror.holdingCompanyName,
         techCodes: technologyCodes(fromMirror.summaryRows),
         speedTierPopulation: nationalSpeedTiers(fromMirror.summaryRows),
+        uploadSpeedTierPopulation: nationalUploadSpeedTiers(fromMirror.summaryRows),
       };
     }
 
@@ -1010,6 +1085,7 @@ export class OpenDataService {
       holdingCompanyName: nameRows[0]?.holdingcompanyname ?? '',
       techCodes: technologyCodes(summaryRows),
       speedTierPopulation: nationalSpeedTiers(summaryRows),
+      uploadSpeedTierPopulation: nationalUploadSpeedTiers(summaryRows),
     };
   }
 
@@ -1026,12 +1102,7 @@ export class OpenDataService {
     },
     ctx: Context,
   ): Promise<GeographySearchResult> {
-    const name = options.name
-      .toUpperCase()
-      .replaceAll('\\', '\\\\')
-      .replaceAll('%', '\\%')
-      .replaceAll('_', '\\_')
-      .replaceAll("'", "''");
+    const name = soqlContainsFragment(options.name);
     const typeFilter = options.geographyType
       ? `type='${options.geographyType}'`
       : `type in (${GEOGRAPHY_TYPES.map((type) => `'${type}'`).join(',')})`;
@@ -1092,6 +1163,7 @@ export class OpenDataService {
     ids: string[],
     ctx: Context,
     asOfDate: AreaFilingDate = LATEST_AREA_FILING_DATE,
+    availability?: NameAvailability,
   ): Promise<Map<string, string>> {
     if (ids.length === 0) {
       return new Map();
@@ -1100,22 +1172,25 @@ export class OpenDataService {
     ctx = { ...ctx, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(TIMEOUT_MS)]) };
     const names = new Map<string, string>();
     for (let offset = 0; offset < ids.length; offset += 50) {
-      ctx.signal.throwIfAborted();
-      const idList = ids
-        .slice(offset, offset + 50)
-        .map((id) => `'${id}'`)
-        .join(',');
-      const rows = await this.fetchAllPages<RawGeographyRow>(
-        DATASET_IDS.GEOGRAPHY_LOOKUP,
-        {
-          $where: `year='${asOfDate.slice(0, 4)}' AND type='${type}' AND geoid IN (${idList})`,
-          $select: 'geoid,type,name',
-          $limit: DEFAULT_LIMIT,
-        },
-        ctx,
-      );
+      const batch = ids.slice(offset, offset + 50);
+      const idList = batch.map((id) => `'${id}'`).join(',');
+      const read = () => {
+        ctx.signal.throwIfAborted();
+        return this.fetchAllPages<RawGeographyRow>(
+          DATASET_IDS.GEOGRAPHY_LOOKUP,
+          {
+            $where: `year='${asOfDate.slice(0, 4)}' AND type='${type}' AND geoid IN (${idList})`,
+            $select: 'geoid,type,name',
+            $limit: DEFAULT_LIMIT,
+          },
+          ctx,
+        );
+      };
+      const rows = availability
+        ? await readOptionalNames(read, batch, availability, ctx.signal)
+        : await read();
 
-      for (const r of rows) {
+      for (const r of rows ?? []) {
         if (r.geoid && r.name) {
           names.set(r.geoid, r.name);
         }
@@ -1173,10 +1248,16 @@ export class OpenDataService {
    * `hoconum IN (…)` window fills with whichever company has the most block
    * rows. A point query per hoconum is indexed and sub-second, so a page
    * resolves in about a second with {@link PROVIDER_NAME_CONCURRENCY} in
-   * flight. Names decorate an identifier the caller already holds, so a lookup
-   * that fails is logged and left out of the map rather than failing the page.
+   * flight. Failed lookups are recorded in unavailableIds so callers can keep
+   * the primary result and distinguish an unavailable name from a missing one.
    */
-  async getProviderNames(hoconums: string[], ctx: Context): Promise<Map<string, string>> {
+  async getProviderNames(
+    hoconums: string[],
+    ctx: Context,
+    unavailableIds = new Set<string>(),
+  ): Promise<Map<string, string>> {
+    ctx.signal.throwIfAborted();
+    const availability = { callerSignal: ctx.signal, unavailableIds };
     const names = new Map<string, string>();
     // These values arrive from upstream JSON and are interpolated into SoQL.
     // The column is numeric, so anything else is not a hoconum.
@@ -1189,14 +1270,13 @@ export class OpenDataService {
           $where: `hoconum='${hoconum}'`,
           $limit: 1,
         });
-        const rows = await this.fetchJson<RawProviderRow>(url, ctx).catch((error: unknown) => {
-          ctx.log.debug('Holding-company name lookup failed — name omitted', {
-            hoconum,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return [] as RawProviderRow[];
-        });
-        const name = rows[0]?.holdingcompanyname;
+        const rows = await readOptionalNames(
+          () => this.fetchJson<RawProviderRow>(url, ctx),
+          [hoconum],
+          availability,
+          ctx.signal,
+        );
+        const name = rows?.[0]?.holdingcompanyname;
         if (name) names.set(hoconum, name);
       }
     };

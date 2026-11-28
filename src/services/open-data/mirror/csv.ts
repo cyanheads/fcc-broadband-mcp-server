@@ -6,7 +6,10 @@
  */
 
 /** Parse a full CSV document into records keyed by the header row. */
-export function parseCsv(text: string): Record<string, string>[] {
+export function parseCsv(
+  text: string,
+  expectedHeader?: readonly string[],
+): Record<string, string>[] {
   const rows: string[][] = [];
   let field = '';
   let row: string[] = [];
@@ -52,9 +55,20 @@ export function parseCsv(text: string): Record<string, string>[] {
   }
 
   const [header, ...data] = rows;
+  if (
+    expectedHeader &&
+    (!header ||
+      header.length !== expectedHeader.length ||
+      expectedHeader.some((column, index) => header[index] !== column))
+  ) {
+    throw new Error(`Invalid FCC CSV header; expected ${expectedHeader.join(', ')}.`);
+  }
   if (!header) return [];
   return data.map((cells) => {
-    const record: Record<string, string> = {};
+    if (expectedHeader && cells.length !== header.length) {
+      throw new Error('Malformed CSV: data row does not match the header width.');
+    }
+    const record: Record<string, string> = Object.create(null);
     for (let i = 0; i < header.length; i++) {
       record[header[i] as string] = cells[i] ?? '';
     }

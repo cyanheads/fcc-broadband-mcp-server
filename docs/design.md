@@ -7,11 +7,11 @@
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
 | `fcc_search_geographies` | Discover distinct 2021 state, county, congressional district, place, CBSA, and tribal GEOIDs by literal name substring; stable offset paging with one-row lookahead. | `name`, `geography_type`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
-| `fcc_search_availability` | Queries June 2021 broadband offerings at a census block, filtered by technology and speed threshold. Returns filing numbers, FCC Registration Numbers and DBA names when available, and advertised speeds. Use `fcc_geocode_block` to obtain a 15-digit 2010 census block FIPS code from coordinates. | `block_fips`, `tech_filter`, `min_speed_down`, `consumer` | `readOnlyHint: true, openWorldHint: false` |
+| `fcc_search_availability` | Queries June 2021 broadband offerings at a census block, filtered by technology and speed threshold. Returns filing numbers, FCC Registration Numbers and DBA names when available, and advertised consumer bandwidth where reported. Use `fcc_geocode_block` to obtain a 15-digit 2010 census block FIPS code from coordinates. | `block_fips`, `tech_filter`, `min_speed_down`, `consumer` | `readOnlyHint: true, openWorldHint: false` |
 | `fcc_get_coverage_summary` | Returns population with zero, one, two, or three-plus providers at a given speed threshold, split by urban/rural and tribal/non-tribal, for one geography and filing date. Supports state, county, congressional district, census place, CBSA, tribal area, and national level. | `geography_type`, `geography_id`, `as_of_date`, `tech_filter`, `speed_down`, `urban_rural_filter`, `tribal_filter` | `readOnlyHint: true, openWorldHint: false` |
 | `fcc_compare_areas` | Compares historical broadband coverage metrics across geographies of the same type in one filing, worst first. | `geography_type`, `geography_ids`, `compare_all_states`, `as_of_date`, `tech_filter`, `speed_down`, `sort_by` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_search_providers` | Searches for ISPs by holding company name, filtered by state and technology type. Returns a deduplicated list of matching providers with `hoconum` identifiers for follow-up calls. Answers "which ISPs serve Washington with fiber?" and "find all Comcast entities." Geographic filtering is state-level; sub-state granularity requires cross-referencing block data. The live path reads a bounded window of deployment rows to find which companies match and reports `scanTruncated` when that set is a sample rather than every match; each company it returns then carries its complete national states and technologies, resolved per company. | `name_search`, `state`, `tech_filter` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_get_provider` | Returns a national-level coverage profile for a specific holding company (by `hoconum`): technologies deployed and the population covered at each download speed tier, taken from the provider summary table's all-technology roll-up. | `hoconum` | `readOnlyHint: true, openWorldHint: false` |
+| `fcc_search_providers` | Finds holding companies with matching deployment filings and returns their national footprints. A full mirror answers completely. The live path discloses when the scan reached its ceiling. | `name_search`, `state`, `county_fips`, `market`, `tech_filter`, `offset`, `limit` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_get_provider` | Returns a national-level coverage profile for a specific holding company (by `hoconum`): technologies deployed and the population covered at each separate download and upload speed tier, taken from the provider summary table's all-technology roll-up. | `hoconum` | `readOnlyHint: true, openWorldHint: false` |
 | `fcc_find_underserved` | Ranks historical broadband gaps by unserved population in one filing, statewide or nationwide. Defaults to rural areas and excludes satellite. | `state`, `geography_type`, `as_of_date`, `speed_down`, `tech_filter`, `min_unserved_pop`, `urban_rural_filter`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false` |
 | `fcc_geocode_block` | Converts a latitude/longitude coordinate to a census block FIPS code (15-digit), county FIPS, county name, state FIPS, state code, and state name. Required prerequisite for `fcc_search_availability` since the broadband dataset is indexed by census block, not address. Uses FCC's public Geo API — no auth required. | `latitude`, `longitude` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
 | `fcc_list_filing_periods` | Lists June 2015–June 2021 Form 477 filing periods and marks accepted Area Table dates with `areaCoverageAvailable`. With credentials, it also lists June 2022 and later BDC dates for `fcc_list_downloads`. | `include_bdc` | `readOnlyHint: true, openWorldHint: false` |
@@ -22,7 +22,7 @@
 | URI Template | Description | Pagination |
 |:-------------|:------------|:-----------|
 | `fcc-broadband://geography/{type}/{id}/summary` | Broadband coverage summary for a specific geography: provider counts by speed tier, urban/rural split, tribal breakdown. Addressable by type and GEOID. | No — single-geography summary |
-| `fcc-broadband://providers/list/{offset}` | One page of the Form 477 holding-company directory: `hoconum` identifiers from the provider summary table, each resolved to a company name, plus the directory total. Reference for picking a `hoconum` before calling `fcc_get_provider`. | Yes — 25 per page, offset cursor, `nextOffset` in the response |
+| `fcc-broadband://providers/list/{offset}` | One page of holding companies with a national all-technology population row: `hoconum` identifiers from the provider summary table, each resolved to a company name, plus the directory total. Reference for picking a `hoconum` before calling `fcc_get_provider`. | Yes — 25 per page, offset cursor, `nextOffset` in the response |
 
 ### Prompts
 
@@ -105,7 +105,7 @@ Each step is independently testable.
 
 ## Tool Detail
 
-`fcc_get_coverage_summary`, `fcc_compare_areas`, and `fcc_find_underserved` share `areaFilingDateInput`. The enum accepts the ten Area Table dates and defaults to `2021-06-30`. Unsupported dates fail as `invalid_arguments` before any Area Table read. For older filings, `dataVintage` is the selected ISO date. The latest filing retains `June 2021 (last Form 477 filing period)`. A `vintageNotice` accompanies filings before December 2020 in both response surfaces, including empty rankings.
+`fcc_get_coverage_summary`, `fcc_compare_areas`, and `fcc_find_underserved` share `areaFilingDateInput`. The enum accepts the ten Area Table dates and defaults to `2021-06-30`. Unsupported dates fail as `invalid_arguments` before any Area Table read. For older filings, `dataVintage` is the selected ISO date. The latest filing retains `June 2021 (latest Form 477 snapshot served here)`. A `vintageNotice` accompanies filings before December 2020 in both response surfaces, including empty rankings.
 
 ### `fcc_get_coverage_summary`
 
@@ -177,13 +177,13 @@ Each step is independently testable.
     .optional()
     .describe('Technology codes to filter, from the complete Form 477 taxonomy: 0=All other, 10=Asymmetric xDSL, 11=ADSL2, 12=VDSL, 20=Symmetric xDSL, 30=Other copper wireline, 40=Cable modem, 41=Cable modem DOCSIS 1/1.1/2.0, 42=Cable modem DOCSIS 3.0, 43=Cable modem DOCSIS 3.1, 50=Fiber to the end user, 60=Satellite, 70=Terrestrial fixed wireless, 90=Electric power line. Omit to return all technologies.'),
   min_speed_down: z.number().min(0).optional()
-    .describe('Minimum advertised download speed in Mbps to include. Omit to return all regardless of speed.'),
+    .describe('Minimum advertised consumer download bandwidth in Mbps.'),
   consumer: z.boolean().optional()
     .describe('Filter to consumer service (true) or business service (false). Omit for both.'),
 }
 ```
 
-**Output:** `blockFips`, distinct holding-company `totalProviders`, `dataVintage`, and provider offerings with `providerId` (the Form 477 filing number), `providerName`, optional `frn` (FCC Registration Number), optional `dbaName` (doing-business-as name), `holdingCompanyName`, `hoconum`, `stateAbbr`, `techCode`, `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `consumer`, and `business`. The filing number and FRN remain strings to preserve leading zeros. Blank or unresolved optional fields are omitted from both response surfaces.
+**Output:** `blockFips`, `totalProviders` counted by distinct `hoconum`, `dataVintage`, and provider offerings with `providerId` (the Form 477 filing number), `providerName`, optional `frn` (FCC Registration Number), optional `dbaName` (doing-business-as name), `holdingCompanyName`, `hoconum`, `stateAbbr`, `techCode`, `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `speedBasis`, `consumer`, and `business`. The filing number and FRN remain strings to preserve leading zeros. Blank or unresolved optional fields are omitted from both response surfaces.
 
 **Error contract:**
 - `block_not_found` (`NotFound`): No providers in the dataset for this census block. Block may be a non-residential area or have no reported coverage.
@@ -201,8 +201,9 @@ Each step is independently testable.
     .describe('2-letter state abbreviation to limit results to providers serving that state.'),
   tech_filter: z.array(z.enum(TECH_CODES)).optional()
     .describe('Technology codes to filter, from the complete Form 477 taxonomy (0, 10–12, 20, 30, 40–43, 50, 60, 70, 90). Omit for all technologies.'),
-  limit: z.number().int().min(1).max(200).default(50)
-    .describe('Max providers to return.'),
+  county_fips: z.string().regex(/^\d{5}$/).optional(),
+  market: z.enum(['consumer', 'business']).optional(),
+  limit: page.input, // Default 50, effective cap 200.
   offset: z.number().int().min(0).default(0)
     .describe('Zero-based start within matching companies.'),
 }
@@ -251,7 +252,7 @@ Each step is independently testable.
     .describe('Minimum population with no coverage to include in results. Defaults to 1, which keeps fully covered areas out of a ranking of underserved ones. Set to 0 to rank every area regardless of unserved population, or higher to drop small gaps (e.g., 500 keeps only areas with at least 500 unserved residents).'),
   urban_rural_filter: z.enum(['all', 'R', 'U']).default('R')
     .describe('Defaults to rural ("R") — where underservice is most concentrated. Use "U" to find underserved urban areas (digital redlining research). Set to "all" for both.'),
-  limit: z.number().int().min(1).max(100).default(20),
+  limit: page.input, // Default 20, effective cap 1,000.
   offset: z.number().int().min(0).default(0),
 }
 ```
@@ -262,7 +263,7 @@ Rank the complete computed match set before slicing, with GEOID tie-breaking and
 
 ### `fcc_list_filing_periods`
 
-Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-to-dataset mapping as the three area tools. BDC rows retain their own dates and omit this flag.
+Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-to-dataset mapping as the three area tools. BDC rows carry the FCC's date and data type together. A single date can appear under both availability and challenge.
 
 ---
 
@@ -275,27 +276,26 @@ Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-
     .describe('BDC as-of date in YYYY-MM-DD format (e.g., "2024-06-30"). Get valid dates from fcc_list_filing_periods.'),
   data_type: z.enum(['availability', 'challenge']).default('availability')
     .describe('"availability" = ISP-reported coverage files (by state and provider). "challenge" = consumer and government dispute records.'),
-  category: z.enum(['Summary', 'State', 'Provider']).optional()
-    .describe('File category. "State" = per-state coverage files. "Provider" = per-provider files. "Summary" = aggregate coverage tables.'),
+  category: z.enum([...AVAILABILITY_CATEGORIES, ...CHALLENGE_CATEGORIES]).optional(),
   technology_type: z.enum(['Fixed Broadband', 'Mobile Broadband', 'Mobile Voice']).optional(),
   state: z.string().regex(/^[A-Z]{2}$/).optional()
     .describe('Filter to one state\'s files.'),
   provider_name: z.string().optional()
     .describe('Partial provider holding company name to filter results.'),
-  limit: z.number().int().min(1).max(200).default(50)
-    .describe('Maximum number of files to return on one page.'),
+  limit: page.input, // Default 50, effective cap 2,200.
   offset: z.number().int().min(0).default(0)
     .describe('Zero-based index of the first file to return, within the files matching the filters.'),
 }
 ```
 
-**Paging:** one as-of date can carry thousands of per-provider files, so the manifest comes back a page at a time. `output.totalFiles` counts every file matching the filters; the `offset`, `pageSize`, `count`, `nextOffset`, and `truncated` enrichment fields describe the page. `nextOffset` is present only while another page exists, and the notice separates an offset past the end from a filter set that matched nothing. Whether the BDC download endpoints accept paging parameters of their own is unestablished — the response envelope carries `result_count` but no cursor or offset field — so the window is cut server-side over the single upstream response.
+**Paging:** one as-of date can carry thousands of per-provider files, so the manifest comes back a page at a time. `output.totalFiles` counts every file matching the filters; the `offset`, `pageSize`, `count`, `nextOffset`, and `truncated` enrichment fields describe the page. `nextOffset` is present only while another page exists, and the notice separates an offset past the end from a filter set that matched nothing. The FCC returns a date-specific manifest. Local filtering precedes the page slice.
 
 **As-of date validation** runs in two stages, split by what each one needs. A date that is not on the calendar, or that falls before `BDC_FIRST_AS_OF_DATE` (2022-06-30), is answerable from the string alone and is rejected ahead of the credentials check. Membership in the published set is only knowable from the credentialed `/listAsOfDates` endpoint, so it runs after that check; the answer is memoized for an hour so the check does not double every call against the API's 10-calls-per-minute budget.
 
 **Error contract:**
 - `credentials_required` (`Unauthorized`): service-level guard when either BDC credential is absent. Startup hides the download tool from MCP discovery in that configuration; its landing card explains setup.
-- `invalid_as_of_date` (`ValidationError`): the date is not on the calendar, predates the first BDC filing period, or is not among the as-of dates the BDC API publishes. The thrown `recovery.hint` says which of the three it was.
+- `invalid_as_of_date` (`ValidationError`) identifies an impossible date, a pre-BDC date, or a date unavailable for the requested manifest type. Recovery names dates for that type.
+- `invalid_download_filters` (`ValidationError`) identifies a category from the other manifest type or an availability-only provider or technology filter on a challenge request.
 
 ---
 
@@ -303,7 +303,7 @@ Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-
 
 ### Dataset IDs (Form 477, FCC Open Data — `opendata.fcc.gov`)
 
-| Dataset | Socrata ID | Content | Last Filing Period |
+| Dataset | Socrata ID | Content | Latest Served Filing Period |
 |:--------|:-----------|:--------|:-------------------|
 | Fixed Broadband Deployment (Jun 2021) | `jdr4-3q4p` | Block-level: provider × block × technology × speed. Also the source for provider name + `hoconum` crosswalk via `$group`. | Jun 2021 |
 | Area Tables | `AREA_TABLE_BY_DATE` in `src/services/open-data/area-filing-periods.ts` | Geography-level population by provider-count bracket, speed tier, urban/rural and tribal segment. The June 2020 entry uses Status V2. | Jun 2021 |
@@ -381,21 +381,21 @@ Tech codes: 0 = All other, 10–12 = DSL (ADSL, ADSL2, VDSL), 20 = DSL (symmetri
 
 **Area Table aggregation for equity analysis.** Each filing has a geography-level table with population-by-provider-count breakdowns. Selecting a single table per request preserves a consistent filing and avoids aggregating deployment rows across millions of blocks. The published series has a discontinuity at December 2020, so earlier results carry a caveat about interpreting changes across that boundary.
 
-**The SQLite mirror covers the final filing.** Block reads and state-scoped area reads use local data for covered states. Provider search and summaries, and June 2021 area reads for CBSA, tribal areas, and the nation, require the full-corpus marker. Earlier Area Tables use FCC Open Data. Ingest derives the provider dimension from deployment pages. `mirror:verify` labels it derived and checks its row count and integrity, with the state roster and full-corpus marker reported separately.
+**The SQLite mirror covers the June 2021 snapshot.** Block reads and state-scoped area reads use local data for covered states. Provider search and summaries, and June 2021 area reads for CBSA, tribal areas, and the nation, require the full-corpus marker. Earlier Area Tables use FCC Open Data. Ingest derives the provider dimension from deployment pages. `mirror:verify` labels it derived and checks its row count and integrity, with the state roster and full-corpus marker reported separately.
 
 **Legacy provider metadata fills on read.** Live deployment reads and new ingests preserve `frn` and `dbaname`. An additive migration keeps existing rows. When an availability query reads legacy offerings with missing metadata, it looks up their stored Socrata row IDs and persists confirmed values or source blanks. A transient lookup failure leaves the local offerings available with a notice and the missing metadata retryable. Caller cancellation interrupts the lookup.
 
 **No address → availability in one call.** The FCC broadband map web UI offers address lookup, but that endpoint requires session auth (confirmed: 401 with credentials, 405 without for all tested paths). The correct programmatic path is: geocode coordinates → census block FIPS → query deployment table. The `fcc_geocode_block` tool handles step one.
 
-**Provider search is state-level, not sub-state.** The deployment table (`jdr4-3q4p`) indexes providers by `stateabbr`, not by county or CBSA FIPS. Sub-state provider geographic filtering would require a block-code cross-reference (expensive, ~50M rows). `fcc_search_providers` therefore accepts `state` as a filter, not `geography_type` + `geography_id`. For "which ISPs serve King County?", the practical path is `fcc_search_availability` on a representative census block in that county, not a geographic provider filter.
+**County provider rosters use census blocks.** The first five digits of a 2010 block GEOID identify its county. County and market selectors constrain the same deployment row as the name, state and technology selectors. A match establishes that the company filed service somewhere in that county. National state and technology footprints retain their original scope.
 
 **Provider names come from the deployment table, one hoconum at a time.** The provider lookup dataset (`awrw-t4m8`) contains only bounding box coordinates, and the provider summary table (`yd9y-6jqe`) has no name column at all — `jdr4-3q4p` is the only source. It offers no shape that returns many names in one pass: `$group` over it is bounded by how many rows match before grouping rather than by the key list (measured 2026-08-13 — 5.2s for a 25-key `hoconum IN (…)`, 44s for one large carrier), and an ungrouped `hoconum IN (…)` window fills with whichever company has the most block rows. So `hoconum` → name resolution is a `$where=hoconum='<id>'&$limit=1` point query per company, indexed and sub-second, run a few at a time. The `fcc-broadband://providers/list/{offset}` resource enumerates from `yd9y-6jqe` and decorates each page this way; `fcc_get_provider` uses the same point query for its one name.
 
-**Provider search reads a window, not an aggregate.** `fcc_search_providers` cannot group the deployment table either — the same bound applies, and a `LIKE '%fragment%'` on `holdingcompanyname` cannot use an index, so no filter combination keeps a grouped search inside the 30s budget. It instead reads a bounded window of raw matching rows (unordered, since `$order` sorts the whole match before the window is taken and collapses the page onto one company) and deduplicates by `hoconum` server-side. Window size is the whole design: cost tracks how far Socrata scans to collect `$limit` matching rows, so a wide window buys sample breadth on common names and pays for it on the rare ones — measured 2026-08-13, 20,000 rows answered `'%Tele%'` in 1.5s but took 44s for one small carrier's full name and 42s for a name matching nothing, both of which are exactly what a caller resolving a name to a `hoconum` types. At 1,000 rows every measured shape lands in 0.2–7s. The result is a sample: `scanTruncated` says so, and no match total is reported while it is true, because computing one needs the grouping that does not work. Deployment rows are per census block, so a match of almost any size fills the window — narrowing the filters raises the share of matches the sample surfaces but never makes it complete. The local Form 477 mirror's FTS5 index over the holding-company name is the only complete path.
+**Provider search reads a window, not an aggregate.** `fcc_search_providers` cannot group the deployment table either — the same bound applies, and an interior substring search on `holdingcompanyname` cannot use an index, so no filter combination keeps a grouped search inside the 30s budget. It instead reads a bounded window of raw matching rows (unordered, since `$order` sorts the whole match before the window is taken and collapses the page onto one company) and deduplicates by `hoconum` server-side. Window size is the whole design: cost tracks how far Socrata scans to collect `$limit` matching rows, so a wide window buys sample breadth on common names and pays for it on the rare ones — measured 2026-08-13, 20,000 rows answered `'%Tele%'` in 1.5s but took 44s for one small carrier's full name and 42s for a name matching nothing, both of which are exactly what a caller resolving a name to a `hoconum` types. At 1,000 rows every measured shape lands in 0.2–7s. The result is a sample: `scanTruncated` says so, and no match total is reported while it is true, because computing one needs the grouping that does not work. Deployment rows are per census block, so a match of almost any size fills the window — narrowing the filters raises the share of matches the sample surfaces but never makes it complete. The local Form 477 mirror's FTS5 index over the holding-company name is the only complete path.
 
 **The window decides which companies match; nothing else about them.** Block-level rows sample a large carrier's blocks far more thinly than its states or technologies, so aggregating a window into a per-provider footprint understates it: measured 2026-08-13, a 1,000-row window shows Comcast (`hoconum` 130317) in 3 of the 5 technology codes and 37 of the 49 states it actually filed. `fcc_search_providers` therefore takes only `hoconum` and a name off the window and resolves each returned company's footprint separately, with `$select=stateabbr,techcode&$where=hoconum='<id>'&$group=stateabbr,techcode`. That group is indexed on the point filter and stays near a second even on the largest carriers, where the same group under an `IN (…)` key list is not — 32s for two large carriers against 3.4s for the same two one at a time, the same asymmetry the name lookups hit — so the resolution fans point queries out twelve at a time rather than batching them. Cost is one lookup per provider returned: measured over fresh companies at that concurrency, 4.4s for 50 and 8.4s for 200 on a typical mix, 13.9s for a page of 50 drawn entirely from the largest carriers. What comes back is each company's whole national footprint, never narrowed to the search's own `state` or `tech_filter` — the filters choose which companies come back, not what is true of them. So the sample is of *which* companies appear, and every company that appears is complete; the `scanTruncated` notice says both. The one field still read off the window is `holdingCompanyName`, because a `hoconum` can carry more than one filed name (130317 files as both Comcast Corporation and Midcontinent Communications) and the name on the matched rows is the one that answers a name search; its description says so.
 
-**Filters select filings; the footprint describes the company.** `name_search`, `state`, and `tech_filter` all go into one `$where` against the deployment table, so they are evaluated together against the full corpus — not against the window, which is drawn from rows that already satisfy them. That conjunction is the right semantic for the pair that matters: `state=WA` with `tech_filter=[50]` returns companies that filed fiber *in Washington*, where a company-level AND would also return one with fiber in Texas and DSL in Washington. It is surprising in one combination, though, and the multi-name `hoconum` is why: every techcode-40 row under 130317 is filed as Midcontinent Communications, so `name_search=Comcast` with `tech_filter=[40]` matches no row and returns nothing, while the same company's resolved `techCodes` list 40 (verified live 2026-08-13). Filtering was left row-level — moving `state` and `tech_filter` onto the resolved footprint would make an unnamed state search draw its window from the whole unfiltered table, trading a real sampling loss for a narrow gain — and the gap is closed by disclosure instead: the two filter descriptions say the filters meet on a single filing, and an empty result from a name paired with either one says so again and points the caller at searching the name alone and reading the footprint off the result.
+**Filters select filings; the footprint describes the company.** `name_search`, `state`, `county_fips`, `market`, and `tech_filter` all go into one `$where` against the deployment table, so they are evaluated together against the full corpus — not against the window, which is drawn from rows that already satisfy them. That conjunction is the right semantic for the pair that matters: `state=WA` with `tech_filter=[50]` returns companies that filed fiber *in Washington*, where a company-level AND would also return one with fiber in Texas and DSL in Washington. It is surprising in one combination, though, and the multi-name `hoconum` is why: every techcode-40 row under 130317 is filed as Midcontinent Communications, so `name_search=Comcast` with `tech_filter=[40]` matches no row and returns nothing, while the same company's resolved `techCodes` list 40 (verified live 2026-08-13). Filtering was left row-level — moving `state` and `tech_filter` onto the resolved footprint would make an unnamed state search draw its window from the whole unfiltered table, trading a real sampling loss for a narrow gain — and the gap is closed by disclosure instead: the two filter descriptions say the filters meet on a single filing, and an empty result from a name paired with either one says so again and points the caller at searching the name alone and reading the footprint off the result.
 
 **`fcc_list_downloads` returns file manifests, not file contents.** BDC availability files are large zipped CSVs — not suitable for inline API response. The tool returns download URLs so callers can retrieve files with their preferred tooling. This is consistent with the BDC API's design: it's a bulk data distribution system, not a query API.
 

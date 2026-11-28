@@ -18,6 +18,7 @@ const FCC_ENV_VARS = [
   'FCC_BDC_USERNAME',
   'FCC_BDC_HASH_VALUE',
   'FCC_OPENDATA_APP_TOKEN',
+  'FCC_CLAMP_LIMITS',
   'FCC_MIRROR_ENABLED',
   'FCC_MIRROR_PATH',
 ] as const;
@@ -52,6 +53,24 @@ describe('getServerConfig', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    [undefined, true],
+    ['', true],
+    [unsubstituted('user_config.FCC_CLAMP_LIMITS'), true],
+    ['true', true],
+    [' false ', false],
+  ])('parses FCC_CLAMP_LIMITS=%s as %s', async (value, expected) => {
+    vi.stubEnv('FCC_CLAMP_LIMITS', value);
+    const { getClampLimits } = await import('@/config/server-config.js');
+    expect(getClampLimits()).toBe(expected);
+  });
+
+  it('reports an invalid FCC_CLAMP_LIMITS value by environment variable name', async () => {
+    vi.stubEnv('FCC_CLAMP_LIMITS', 'maybe');
+    const { getClampLimits } = await import('@/config/server-config.js');
+    expect(() => getClampLimits()).toThrow(/FCC_CLAMP_LIMITS/);
   });
 
   describe('mirrorPath', () => {
@@ -105,6 +124,10 @@ describe('getServerConfig', () => {
   });
 
   describe('mirrorEnabled', () => {
+    it('reports an unrecognized flag as a configuration error naming the variable', async () => {
+      await expect(loadConfig({ FCC_MIRROR_ENABLED: 'tru' })).rejects.toThrow(/FCC_MIRROR_ENABLED/);
+    });
+
     it.each(['1', 'true', 'TRUE', 'yes', 'on', ' true '])('enables on %s', async (value) => {
       expect((await loadConfig({ FCC_MIRROR_ENABLED: value })).mirrorEnabled).toBe(true);
     });

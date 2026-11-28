@@ -16,6 +16,9 @@ describe('broadband_equity_analysis', () => {
     expect(content.text).toContain('as_of_date');
     expect(content.text).toContain('December 2020');
     expect(content.text).toContain('all fixed wireless');
+    expect(content.text).toContain('county_fips');
+    expect(content.text).toContain('market: "consumer"');
+    expect(content.text).toContain('disclose any truncated live search');
     expect(content.text).toContain('cannot establish current BEAD eligibility or address service');
     expect(content.text).not.toContain('Identify BEAD-eligible locations');
   });

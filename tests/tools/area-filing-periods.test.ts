@@ -32,10 +32,11 @@ describe('historical Area Table tools', () => {
       as_of_date: '2021-06-30',
     });
     expect(defaultResult.structuredContent).toMatchObject({
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
       population: { total: 45 },
     });
     expect(defaultResult.structuredContent).not.toHaveProperty('vintageNotice');
+    expect(JSON.stringify(defaultResult.content)).toContain('latest Form 477 snapshot served here');
     expect(defaultResult.structuredContent).toEqual(explicitResult.structuredContent);
     expect(defaultResult.content).toEqual(explicitResult.content);
     expect(fetchMock).toHaveBeenCalledTimes(2);

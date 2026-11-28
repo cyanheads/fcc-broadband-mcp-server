@@ -17,6 +17,7 @@ import {
   isCovered,
   listCovered,
   markCovered,
+  providerAliasesReady,
   stateScope,
 } from '@/services/open-data/mirror/stores.js';
 
@@ -24,8 +25,47 @@ let dir: string;
 let stores: Form477Stores;
 const fetchMock = vi.fn<typeof fetch>();
 
-function csv(text = 'sid\n'): Response {
+function csv(text: string): Response {
   return new Response(text, { headers: { 'Content-Type': 'text/csv' } });
+}
+
+const DEPLOYMENT_HEADER =
+  'sid,blockcode,provider_id,providername,holdingcompanyname,hoconum,stateabbr,techcode,maxaddown,maxadup,consumer,business,frn,dbaname';
+const AREA_HEADER = 'sid,type,id,tech,speed,urban_rural,tribal_non,has_0,has_1,has_2,has_3more';
+const SUMMARY_HEADER =
+  'sid,hoconum,tech,d_1,d_2,d_3,d_4,d_5,d_6,d_7,d_8,u_1,u_2,u_3,u_4,u_5,u_6,u_7,u_8,u_9';
+const GEOGRAPHY_HEADER = 'sid,geoid,type,name';
+const headersByPath = new Map([
+  ['/resource/jdr4-3q4p.csv', DEPLOYMENT_HEADER],
+  ['/resource/xvwq-qtaj.csv', AREA_HEADER],
+  ['/resource/yd9y-6jqe.csv', SUMMARY_HEADER],
+  ['/resource/v5vt-e7vw.csv', GEOGRAPHY_HEADER],
+]);
+
+function page(header: string, records: Record<string, string>[] = []): Response {
+  const columns = header.split(',');
+  const rows = records.map((row) =>
+    columns.map((column) => `"${(row[column] ?? '').replaceAll('"', '""')}"`).join(','),
+  );
+  return csv(`${[header, ...rows].join('\n')}\n`);
+}
+
+function emptyPage(input: Parameters<typeof fetch>[0]): Response {
+  const header = headersByPath.get(new URL(String(input)).pathname);
+  if (!header) throw new Error('Unexpected FCC dataset in fixture');
+  return csv(
+    `${header
+      .split(',')
+      .map((column) => `"${column}"`)
+      .join(',')}\n`,
+  );
+}
+
+function fullDeploymentPage(): Response {
+  return page(
+    DEPLOYMENT_HEADER,
+    Array.from({ length: 50_000 }, (_, i) => ({ sid: `d${i}` })),
+  );
 }
 
 function requests(): URL[] {
@@ -46,8 +86,10 @@ async function expectIngestFailure(
   await Promise.all(Object.values(stores).map((store) => store.raw()));
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const rejection = expect(runMirrorInit(options)).rejects.toThrow(message);
+  const checked = Promise.allSettled([rejection]);
   await vi.runAllTimersAsync();
-  await rejection;
+  const [result] = await checked;
+  if (result.status === 'rejected') throw result.reason;
   vi.useRealTimers();
 }
 
@@ -55,7 +97,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'fcc-ingest-test-'));
   stores = createForm477Stores(dir);
   fetchMock.mockReset();
-  fetchMock.mockImplementation(async () => csv());
+  fetchMock.mockImplementation(async (input) => emptyPage(input));
   vi.stubGlobal('fetch', fetchMock);
 });
 
@@ -67,16 +109,179 @@ afterEach(async () => {
 });
 
 describe('runMirrorInit', () => {
+  it('rejects an HTML 200 without marking a state or advancing its cursor', async () => {
+    await completeSmallTables();
+    fetchMock.mockImplementation(
+      async () =>
+        new Response('<html>Temporarily unavailable</html>', {
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    );
+    await expectIngestFailure({ stores, states: ['11'], pageDelayMs: 0 }, 'Invalid FCC CSV header');
+    expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
+    expect((await stores.deployment.readState()).cursor).toBeUndefined();
+  });
+
+  it('restarts a falsely covered legacy state at zero and preserves other state coverage', async () => {
+    await completeSmallTables();
+    await stores.deployment.applyBatch([{ sid: 'wa', blockcode: '530330001001001' }], []);
+    const deployment = await stores.deployment.raw();
+    const legacy = deployment.prepare(
+      'INSERT INTO mirror_coverage (scope, completed_at) VALUES (?, ?)',
+    );
+    for (const scope of [stateScope('11'), stateScope('53'), FULL_SCOPE]) {
+      legacy.run(scope, '2026-01-01T00:00:00Z');
+    }
+    await stores.deployment.writeState({
+      status: 'error',
+      mode: 'init',
+      cursor: JSON.stringify({ scope: 'state:11', offset: 50000 }),
+    });
+    await stores.area.writeState({
+      status: 'error',
+      mode: 'init',
+      cursor: JSON.stringify({ scope: 'state:11', offset: 50000 }),
+    });
+    deployment.exec(
+      'ALTER TABLE mirror_coverage DROP COLUMN verified; DELETE FROM schema_version WHERE version = 3;',
+    );
+    await stores.deployment.close();
+    expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
+    expect(await isCovered(stores.deployment, FULL_SCOPE)).toBe(false);
+    fetchMock.mockResolvedValueOnce(
+      page(DEPLOYMENT_HEADER, [{ sid: 'd1', blockcode: '110010001011000', stateabbr: 'DC' }]),
+    );
+    await expect(runMirrorInit({ stores, states: ['11', '53'], pageDelayMs: 0 })).resolves.toEqual({
+      full: false,
+      statesIngested: ['11'],
+      statesSkipped: ['53'],
+    });
+    expect(requests().map((url) => url.searchParams.get('$offset'))).toEqual(['0', '0']);
+    expect(await listCovered(stores.deployment)).toEqual(['state:11', 'state:53']);
+  });
+
+  it('recovers both same-state technology aliases from a populated mirror without HTTP', async () => {
+    await completeSmallTables();
+    await markCovered(stores.deployment, FULL_SCOPE);
+    const deploymentRows = [
+      {
+        sid: 'radiate',
+        blockcode: '060790123043003',
+        hoconum: '130079',
+        stateabbr: 'CA',
+        techcode: '30',
+        holdingcompanyname: 'Radiate Holdings, LP',
+        consumer: '1',
+      },
+      {
+        sid: 'wave',
+        blockcode: '060750176013008',
+        hoconum: '130079',
+        stateabbr: 'CA',
+        techcode: '30',
+        holdingcompanyname: 'WaveDivision Holdings, LLC',
+        business: '1',
+      },
+    ];
+    await stores.deployment.applyBatch(deploymentRows, []);
+    await stores.providerDim.applyBatch([{ ...deploymentRows[1], combo: '130079|CA|30' }], []);
+    const providerDb = await stores.providerDim.raw();
+    providerDb.exec(
+      'DROP TABLE provider_alias_repair; DELETE FROM schema_version WHERE version = 2;',
+    );
+    await stores.providerDim.close();
+    expect(await providerAliasesReady(stores)).toBe(false);
+    await runMirrorInit({ stores, states: [], pageDelayMs: 0 });
+    await runMirrorInit({ stores, states: [], pageDelayMs: 0 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await providerAliasesReady(stores)).toBe(true);
+    expect(await stores.providerDim.count()).toBe(2);
+    for (const [market, expected] of [
+      ['consumer', 'Radiate Holdings, LP'],
+      ['business', 'WaveDivision Holdings, LLC'],
+    ]) {
+      const result = await stores.providerDim.query({
+        filters: [{ column: market!, op: 'eq', value: '1' }],
+        limit: 10,
+        offset: 0,
+      });
+      expect(result.rows).toMatchObject([{ holdingcompanyname: expected }]);
+    }
+  });
+
+  it('retains a committed alias checkpoint when backfill is interrupted', async () => {
+    await completeSmallTables();
+    const deploymentDb = await stores.deployment.raw();
+    deploymentDb.exec(`
+      WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 50001)
+      INSERT INTO deployment(sid,hoconum,stateabbr,techcode,holdingcompanyname)
+      SELECT CAST(id AS TEXT), '130079', 'CA', '30',
+        CASE WHEN id = 50001 THEN 'Radiate Holdings, LP' ELSE 'WaveDivision Holdings, LLC' END
+      FROM ids;
+    `);
+    const controller = new AbortController();
+    const progress = vi.fn(() => controller.abort(new Error('backfill interrupted')));
+    await expect(
+      runMirrorInit({ stores, states: [], signal: controller.signal, log: { info: progress } }),
+    ).rejects.toThrow('backfill interrupted');
+    expect(await providerAliasesReady(stores)).toBe(false);
+    expect(await stores.providerDim.count()).toBe(1);
+    await closeForm477Stores(stores);
+    stores = createForm477Stores(dir);
+    const resumed = vi.fn();
+    await runMirrorInit({ stores, states: [], log: { info: resumed } });
+    expect(resumed).toHaveBeenCalledExactlyOnceWith(
+      'Backfilled provider aliases from local deployment rows',
+      { rowId: 50_001 },
+    );
+    expect(await providerAliasesReady(stores)).toBe(true);
+    expect(await stores.providerDim.count()).toBe(2);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('drains small tables before a state and persists mapped rows and distinct providers', async () => {
     fetchMock
-      .mockResolvedValueOnce(csv('sid,geoid,type,name\ng1,11,state,"Washington, DC"\n'))
-      .mockResolvedValueOnce(csv('sid,hoconum,tech,d_1\np1,100,all,30\n'))
       .mockResolvedValueOnce(
-        csv(
-          'sid,blockcode,hoconum,stateabbr,techcode,maxaddown,maxadup,holdingcompanyname\nd1,11001,100,DC,50,1000,invalid,Example\nd2,11002,100,DC,50,,10,Example\nd3,11003,,DC,50,25,3,Unknown\n',
-        ),
+        page(GEOGRAPHY_HEADER, [{ sid: 'g1', geoid: '11', type: 'state', name: 'Washington, DC' }]),
       )
-      .mockResolvedValueOnce(csv('sid,type,id,has_0\na1,county,11001,12\n'));
+      .mockResolvedValueOnce(
+        page(SUMMARY_HEADER, [{ sid: 'p1', hoconum: '100', tech: 'all', d_1: '30' }]),
+      )
+      .mockResolvedValueOnce(
+        page(DEPLOYMENT_HEADER, [
+          {
+            sid: 'd1',
+            blockcode: '11001',
+            hoconum: '100',
+            stateabbr: 'DC',
+            techcode: '50',
+            maxaddown: '1000',
+            maxadup: 'invalid',
+            holdingcompanyname: 'Example',
+          },
+          {
+            sid: 'd2',
+            blockcode: '11002',
+            hoconum: '100',
+            stateabbr: 'DC',
+            techcode: '50',
+            maxadup: '10',
+            holdingcompanyname: 'Example',
+          },
+          {
+            sid: 'd3',
+            blockcode: '11003',
+            stateabbr: 'DC',
+            techcode: '50',
+            maxaddown: '25',
+            maxadup: '3',
+            holdingcompanyname: 'Unknown',
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        page(AREA_HEADER, [{ sid: 'a1', type: 'county', id: '11001', has_0: '12' }]),
+      );
 
     await expect(
       runMirrorInit({ stores, states: ['11'], appToken: 'test-token', pageDelayMs: 0 }),
@@ -104,9 +309,15 @@ describe('runMirrorInit', () => {
       { maxaddown: null, maxadup: 10 },
     ]);
     expect(await stores.providerDim.count()).toBe(1);
-    expect(await stores.providerDim.getByIds(['100|DC|50'])).toMatchObject([
-      { holdingcompanyname: 'Example' },
-    ]);
+    expect(
+      (
+        await stores.providerDim.query({
+          filters: [{ column: 'hoconum', op: 'eq', value: '100' }],
+          limit: 10,
+          offset: 0,
+        })
+      ).rows,
+    ).toMatchObject([{ holdingcompanyname: 'Example' }]);
     expect(await stores.geography.getByIds(['g1'])).toMatchObject([{ name: 'Washington, DC' }]);
     expect(await stores.providerSummary.getByIds(['p1'])).toMatchObject([{ d_1: '30', d_8: '' }]);
     expect(await stores.area.getByIds(['a1'])).toMatchObject([
@@ -139,7 +350,12 @@ describe('runMirrorInit', () => {
 
   it('stores the text identity and records confirmed blanks for newly ingested rows', async () => {
     await completeSmallTables();
-    fetchMock.mockResolvedValueOnce(csv('sid,frn,dbaname\nd1,0001857952,AT&T Mississippi\nd2,,\n'));
+    fetchMock.mockResolvedValueOnce(
+      page(DEPLOYMENT_HEADER, [
+        { sid: 'd1', frn: '0001857952', dbaname: 'AT&T Mississippi' },
+        { sid: 'd2' },
+      ]),
+    );
     await runMirrorInit({ stores, states: ['28'], pageDelayMs: 0 });
     expect(requests()[0]?.searchParams.get('$select')).toContain('frn,dbaname');
     expect(await stores.deployment.getByIds(['d1', 'd2'])).toMatchObject([
@@ -159,7 +375,7 @@ describe('runMirrorInit', () => {
   it('marks full coverage only after the national slice completes and skips it thereafter', async () => {
     await completeSmallTables();
     for (const fips of ALL_STATE_FIPS) await markCovered(stores.deployment, stateScope(fips));
-    fetchMock.mockResolvedValueOnce(csv('sid,type,id\nn1,nation,0\n'));
+    fetchMock.mockResolvedValueOnce(page(AREA_HEADER, [{ sid: 'n1', type: 'nation', id: '0' }]));
     await expect(runMirrorInit({ stores, states: 'full', pageDelayMs: 0 })).resolves.toEqual({
       full: true,
       statesIngested: [],
@@ -203,48 +419,58 @@ describe('runMirrorInit', () => {
     expect(requests().map((url) => url.searchParams.get('$offset'))).toEqual(['7', '0', '0', '9']);
   });
 
-  it('persists a full page before failure and resumes from that page on retry', async () => {
-    await completeSmallTables();
-    const fullPage = `sid\n${Array.from({ length: 50_000 }, (_, i) => `d${i}`).join('\n')}\n`;
-    fetchMock.mockImplementation(async () => new Response('unavailable', { status: 400 }));
-    fetchMock.mockResolvedValueOnce(csv(fullPage));
-    await expectIngestFailure(
-      { stores, states: ['11'], pageDelayMs: 0 },
-      'FCC Open Data returned 400',
-    );
-    expect(requests()[0]?.searchParams.get('$offset')).toBe('0');
-    expect(
-      requests()
-        .slice(1)
-        .map((url) => url.searchParams.get('$offset')),
-    ).toEqual(['50000', '50000', '50000', '50000']);
-    expect(await stores.deployment.count()).toBe(50_000);
-    expect(await stores.deployment.readState()).toMatchObject({
-      status: 'error',
-      cursor: JSON.stringify({ scope: 'state:11', offset: 50_000 }),
-    });
-    expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
-    fetchMock.mockReset();
-    fetchMock.mockImplementation(async () => csv());
-    fetchMock.mockResolvedValueOnce(csv('sid\nlast\n')).mockResolvedValueOnce(csv());
-    await runMirrorInit({ stores, states: ['11'], pageDelayMs: 0 });
-    expect(requests()[0]?.searchParams.get('$offset')).toBe('50000');
-    expect(await stores.deployment.count()).toBe(50_001);
-    expect(await isCovered(stores.deployment, stateScope('11'))).toBe(true);
-  }, 30_000);
+  it.each([
+    [400, 'unavailable', 'FCC Open Data returned 400'],
+    [200, '<html>Temporarily unavailable</html>', 'Invalid FCC CSV header'],
+  ])(
+    'preserves its cursor and resumes after a second-page HTTP %s failure',
+    async (status, payload, message) => {
+      await completeSmallTables();
+      fetchMock.mockImplementation(async () => new Response(payload, { status }));
+      fetchMock.mockResolvedValueOnce(fullDeploymentPage());
+      await expectIngestFailure({ stores, states: ['11'], pageDelayMs: 0 }, message);
+      expect(requests()[0]?.searchParams.get('$offset')).toBe('0');
+      expect(
+        requests()
+          .slice(1)
+          .map((url) => url.searchParams.get('$offset')),
+      ).toEqual(['50000', '50000', '50000', '50000']);
+      expect(await stores.deployment.count()).toBe(50_000);
+      expect(await stores.deployment.readState()).toMatchObject({
+        status: 'error',
+        cursor: JSON.stringify({ scope: 'state:11', offset: 50_000 }),
+      });
+      expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
+      fetchMock.mockReset();
+      fetchMock.mockImplementation(async (input) => emptyPage(input));
+      fetchMock.mockResolvedValueOnce(page(DEPLOYMENT_HEADER, [{ sid: 'last' }]));
+      await runMirrorInit({ stores, states: ['11'], pageDelayMs: 0 });
+      expect(requests()[0]?.searchParams.get('$offset')).toBe('50000');
+      expect(await stores.deployment.count()).toBe(50_001);
+      expect(await isCovered(stores.deployment, stateScope('11'))).toBe(true);
+    },
+    30_000,
+  );
 
   it.each([
-    ['missing row identity', 'blockcode\n11001\n', "without ':id as sid'"],
-    ['malformed CSV', 'sid\n"unterminated', 'Malformed CSV'],
+    [
+      'missing row identity',
+      `${DEPLOYMENT_HEADER}\n${','.repeat(13)}\n`,
+      "without ':id as sid'",
+      1,
+    ],
+    ['unexpected columns', 'blockcode\n11001\n', 'Invalid FCC CSV header', 4],
+    ['malformed CSV', `${DEPLOYMENT_HEADER}\n"unterminated`, 'Malformed CSV', 4],
+    ['short row', `${DEPLOYMENT_HEADER}\nd1,11001\n`, 'header width', 4],
   ])(
     'does not mark a state covered after %s',
-    async (_name, page, message) => {
+    async (_name, text, message, attempts) => {
       await completeSmallTables();
-      fetchMock.mockImplementation(async () => csv(page));
+      fetchMock.mockImplementation(async () => csv(text));
       await expectIngestFailure({ stores, states: ['11'], pageDelayMs: 0 }, message);
       expect(await stores.deployment.count()).toBe(0);
       expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
-      expect(fetchMock).toHaveBeenCalledTimes(message === 'Malformed CSV' ? 4 : 1);
+      expect(fetchMock).toHaveBeenCalledTimes(attempts);
     },
     30_000,
   );
@@ -252,7 +478,7 @@ describe('runMirrorInit', () => {
   it('keeps deployment data but withholds coverage when the area page fails', async () => {
     await completeSmallTables();
     fetchMock.mockImplementation(async () => new Response('bad', { status: 400 }));
-    fetchMock.mockResolvedValueOnce(csv('sid\nd1\n'));
+    fetchMock.mockResolvedValueOnce(page(DEPLOYMENT_HEADER, [{ sid: 'd1' }]));
     await expectIngestFailure({ stores, states: ['11'], pageDelayMs: 0 }, '400');
     expect(await stores.deployment.count()).toBe(1);
     expect(await isCovered(stores.deployment, stateScope('11'))).toBe(false);
@@ -309,9 +535,7 @@ describe('runMirrorInit', () => {
     await Promise.all(Object.values(stores).map((store) => store.raw()));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const controller = new AbortController();
-    fetchMock.mockResolvedValueOnce(
-      csv(`sid\n${Array.from({ length: 50_000 }, (_, i) => `d${i}`).join('\n')}\n`),
-    );
+    fetchMock.mockResolvedValueOnce(fullDeploymentPage());
     const pending = runMirrorInit({ stores, states: ['11'], signal: controller.signal });
     const rejection = expect(pending).rejects.toThrow('cancel between pages');
     await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(0));
@@ -332,7 +556,7 @@ describe('runMirrorInit', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     fetchMock
       .mockRejectedValueOnce(new Error('connection reset'))
-      .mockResolvedValueOnce(csv('sid\nd1\n'));
+      .mockResolvedValueOnce(page(DEPLOYMENT_HEADER, [{ sid: 'd1' }]));
     const pending = runMirrorInit({ stores, states: ['11'], pageDelayMs: 0 });
     await vi.runAllTimersAsync();
     expect(await pending).toEqual({ full: false, statesIngested: ['11'], statesSkipped: [] });
@@ -349,9 +573,7 @@ describe('runMirrorInit', () => {
     await completeSmallTables();
     await Promise.all(Object.values(stores).map((store) => store.raw()));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    fetchMock.mockResolvedValueOnce(
-      csv(`sid\n${Array.from({ length: 50_000 }, (_, i) => `d${i}`).join('\n')}\n`),
-    );
+    fetchMock.mockResolvedValueOnce(fullDeploymentPage());
     const pending = runMirrorInit({ stores, states: ['11', '53'] });
     await vi.runAllTimersAsync();
     expect(await pending).toEqual({ full: false, statesIngested: ['11', '53'], statesSkipped: [] });

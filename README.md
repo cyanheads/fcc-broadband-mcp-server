@@ -78,13 +78,14 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 
 - `block_fips` (15 digits, 2010 vintage) is required; `tech_filter` (Form 477 technology codes), `min_speed_down` (Mbps), and `consumer` (`true` consumer, `false` business) narrow the rows
 - One row per offering with a Form 477 filing number (`providerId`), optional FCC Registration Number (`frn`) and doing-business-as name (`dbaName`), `hoconum`, `techCode` / `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `consumer`, and `business`. Filing numbers and FRNs are strings that preserve leading zeros
-- `totalProviders` counts distinct holding companies. An unfiltered block with no providers fails as `block_not_found`. A filtered query that matches nothing returns an empty list with a `notice`
+- `totalProviders` counts distinct holding-company numbers after filtering. Filed names and individual offerings are preserved. An unfiltered block with no providers fails as `block_not_found`. A filtered query that matches nothing returns an empty list with a `notice`
+- `speedBasis: "consumer"` identifies advertised consumer bandwidth, including on filings that also serve businesses. Business-only offerings return `"not_reported"`. The two numeric FCC columns and `min_speed_down` refer to consumer bandwidth
 
 ---
 
 ### `fcc_search_geographies` <sub>tool</sub>
 
-- Required nonblank `name` matches a case-insensitive literal substring; optional `geography_type` is `state`, `county`, `cd`, `place`, `cbsa`, or `tribal`, `limit` defaults to 20 (max 100), and `offset` starts at 0
+- Required nonblank `name` matches a case-insensitive literal substring. Optional `geography_type` is `state`, `county`, `cd`, `place`, `cbsa`, or `tribal`. The default page is 20 matches and the cap is 12,500
 - Returns distinct `{ geography_type, geography_id, name }` matches in stable name/type/GEOID order, plus `count`, `offset`, and `nextOffset` only when more matches remain. Empty and past-end pages carry guidance; no total count is computed
 - Uses the live FCC lookup with `year='2021'` even when the mirror is enabled. Include a location qualifier in `name` to narrow matches; CBSA codes do not establish state membership. Pass the selected type and GEOID to `fcc_get_coverage_summary`
 
@@ -106,20 +107,22 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 - `as_of_date` selects one supported Area Table filing for the entire comparison. June 2021 is the default
 - Every sort ranks worst first, so `rank` 1 is the area most in need; rows carry `id`, `name` when resolved, the provider-count populations, and all three percentages. Fails as `missing_geography_ids`, `invalid_all_states_combo`, `invalid_geography_id_shape`, or `no_data_found`
 - `unmatchedIds` identifies queried IDs without coverage rows, separately from IDs excluded by the comparison cap. Reads run in batches of at most 50; ranking happens once across all returned statistics
+- Percentages are ranked before display rounding. Exact ties use ascending GEOID
 
 ---
 
 ### `fcc_find_underserved` <sub>tool</sub>
 
-- `state` (USPS state or territory code) scopes the search, otherwise it runs nationwide; `geography_type` is `county` (default), `cd`, `place`, or `cbsa`; `urban_rural_filter` defaults to `R`, `min_unserved_pop` to 1, and `limit` to 20 (max 100). Start `offset` at 0 and follow `nextOffset`
+- `state` (USPS state or territory code) scopes the search, otherwise it runs nationwide; `geography_type` is `county` (default), `cd`, `place`, or `cbsa`; `urban_rural_filter` defaults to `R` and `min_unserved_pop` to 1. The default page is 20 areas and the cap is 1,000. Start `offset` at 0 and follow `nextOffset`
 - `as_of_date` selects the filing to rank (default June 2021). Keep it fixed when following `nextOffset`. The filing and any comparability notice are included even when the page is empty
+- For `geography_type: "cbsa"`, state membership comes from the filing-year metro title. A multistate metro's figures cover the whole metro
 - Areas are ranked globally by `noCoverage`, with GEOID tie-breaking, before paging; rows carry `rank`, `id`, `name`, `oneProvider`, `total`, `unservedPct`, and `coveragePct`. `totalFound` counts matches before paging. An unrecognized `state` fails as `unknown_state`; notices distinguish no matching areas from an exhausted page
 
 ---
 
 ### `fcc_search_providers` <sub>tool</sub>
 
-- `name_search` (case-insensitive partial name), `state`, and `tech_filter` are all optional and must hold on the same filing; `limit` defaults to 50 (max 200). Start `offset` at 0 and follow `nextOffset`; unknown USPS state or territory codes fail as `unknown_state` before querying
+- `name_search` (case-insensitive literal substring), `state`, `county_fips`, `market` (`consumer` or `business`), and `tech_filter` are optional and must hold on the same filing. The default page is 50 providers and the cap is 200. Start `offset` at 0 and follow `nextOffset`. Unknown USPS state or territory codes fail as `unknown_state` before querying
 - Deduplicated holding companies with `hoconum`, `holdingCompanyName`, and national `statesServed` / `techCodes` that the filters never narrow. No match returns an empty list with a `notice`; a live search over its 30-second budget fails as `live_search_timeout`
 - A full-corpus mirror (`FCC_MIRROR_ENABLED=true`) pages the complete matching company set in `hoconum` order and reports `totalCount`. Against the live API, `scanTruncated: true` marks a sample and withholds `totalCount`; continuation covers only the sampled set, which can change between calls
 
@@ -128,28 +131,29 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 ### `fcc_get_provider` <sub>tool</sub>
 
 - `hoconum` (digits only) from `fcc_search_providers` or the providers directory resource
-- Returns `techCodes` / `techLabels` and `speedTierPopulation`, which counts each person once and omits empty tiers; business-only carriers come back with both lists empty. Fails as `provider_not_found`, or `live_provider_timeout` past the 30-second budget
+- `speedTierPopulation` gives national download-tier counts and `uploadSpeedTierPopulation` gives upload-tier counts. Each direction counts people separately. The two counts cannot establish how many people meet a paired speed threshold. Profiles without reported population tiers carry block lookup guidance. The response also includes `techCodes` and `techLabels`. Failures include `provider_not_found` and `live_provider_timeout` after the 30-second live query budget.
 
 ---
 
 ### `fcc_list_filing_periods` <sub>tool</sub>
 
-- Always returns the Form 477 periods; `include_bdc: true` adds BDC as-of dates when credentials are configured
+- Lists the Form 477 snapshots served here through June 2021. The FCC also collected later Form 477 filings. With credentials, `include_bdc: true` adds BDC dates and their published `dataType`
 - `periods` newest first, each with `asOfDate` and `source` (`form477` or `bdc`), plus `form477Count`, `bdcCount`, and `hasBdcCredentials`. Use Form 477 entries with `areaCoverageAvailable: true` for the three area tools. BDC entries omit that flag. Missing credentials leave `bdcCount` at 0
 
 ---
 
 ### `fcc_list_downloads` <sub>tool</sub>
 
-- `as_of_date` (`YYYY-MM-DD`) is required; filter by `data_type` (`availability` default, or `challenge`), `category` (`Summary`, `State`, `Provider`), `technology_type` (`Fixed Broadband`, `Mobile Broadband`, `Mobile Voice`), `state`, and `provider_name`; `limit` defaults to 50 (max 200), paged with `offset`
-- Returns file metadata and a `downloadUrl` per file, not file contents; `totalFiles` counts every match and `nextOffset` is omitted on the last page. Fails as `invalid_as_of_date` for an unsupported date
+- Choose an `as_of_date` and `data_type` pair from `fcc_list_filing_periods`. Availability supports the Summary, State, and Provider categories, technology, state, and provider name filters. Challenge supports its own categories and a state filter. The default page is 50 files and the cap is 2,200. Start `offset` at 0 and follow `nextOffset`
+- Incompatible filters fail as `invalid_download_filters`. An unsupported date for the requested data type fails as `invalid_as_of_date`
+- Each file has a string `fileId` and an authenticated `downloadUrl`. When provided, `recordCount` is numeric and `stateFips` preserves leading zeros. Challenge rows can lack a filename. `totalFiles` counts every match and `nextOffset` is omitted on the last page
 - Available to MCP clients only when both BDC credentials are configured at startup. Otherwise the HTTP landing page retains its disabled card and setup guidance
 
 ---
 
 ### `fcc-broadband://geography/{type}/{id}/summary` <sub>resource</sub>
 
-- `type` takes the seven `fcc_get_coverage_summary` geography types; `id` is a FIPS GEOID checked for digit count, `0` for `nation`
+- `type` takes the seven `fcc_get_coverage_summary` geography types. Tribal IDs use four digits followed by `R` or `T`. Use `0` for the nation. A national URI with another ID returns the national result and identifies the ignored ID
 - Fixed at June 2021, 25/3 Mbps, and satellite-inclusive `acfosw`. Returns `population`, the three percentages, and `segments` as `application/json`. Use `fcc_get_coverage_summary` to select a filing date, threshold, or filter
 
 ---
@@ -157,7 +161,7 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 ### `fcc-broadband://providers/list/{offset}` <sub>resource</sub>
 
 - `offset` pages the directory 25 entries at a time in `hoconum` order; start at `0` and follow `nextOffset`
-- Entries carry `hoconum` and, when resolved, `holdingCompanyName`; each page reports `total` and `count`. To find one company by name, use `fcc_search_providers`
+- Entries carry `hoconum` and, when resolved, `holdingCompanyName`. The directory total counts companies with a national all-technology population row. To find companies that appear only in deployment filings, use `fcc_search_providers` with a full mirror
 
 ---
 
@@ -173,7 +177,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 FCC-specific:
 
 - Three FCC sources, all US government public-domain data: Form 477 on FCC Open Data (Socrata), the BDC Public Data API, and the FCC Geo API
-- Form 477 tools and resources work without credentials. Block availability, provider tools, and resources use the final June 2021 filing. BDC data is available as bulk-file manifests. `fcc_list_downloads` is advertised to MCP clients when both `FCC_BDC_USERNAME` and `FCC_BDC_HASH_VALUE` are configured
+- Form 477 tools and resources work without credentials. Block availability, provider tools, and resources use the June 2021 snapshot. BDC data is available as bulk-file manifests. `fcc_list_downloads` is advertised to MCP clients when both `FCC_BDC_USERNAME` and `FCC_BDC_HASH_VALUE` are configured
 - The area tools accept every nonempty alphabetical combination of `a` DSL, `c` cable, `f` fiber, `o` other, `s` satellite, and `w` fixed wireless. The default `acfow` excludes satellite; explicit `acfosw` includes it. Deployment tools use numeric technology codes instead
 - Area speed keys select download/upload pairs in Mbps: `0.2` → 0.2/0.2, `4` → 4/1, `10` → 10/1, `25` → 25/3 (default), `100` → 100/10, `250` → 250/25, and `1000` → 1000/100. Historical population aggregates cannot establish current BEAD eligibility or address service; the 100/10 tier does not establish 100/20 availability
 - The three area tools query pre-aggregated Area Tables. They accept the ten June and December filing dates from `2016-12-31` through `2021-06-30` and resolve geography names in the filing year. Unsupported dates fail as `invalid_arguments`. Results before `2020-12-31` carry a `vintageNotice` about comparing across that boundary
@@ -287,6 +291,7 @@ cp .env.example .env
 | `FCC_BDC_USERNAME` | FCC account email for the BDC API. Needed by `fcc_list_downloads` and for BDC dates in `fcc_list_filing_periods`. | none |
 | `FCC_BDC_HASH_VALUE` | API token hash from broadbandmap.fcc.gov "Manage API Access". Pairs with `FCC_BDC_USERNAME`. | none |
 | `FCC_OPENDATA_APP_TOKEN` | Socrata app token; raises FCC Open Data rate limits. | none |
+| `FCC_CLAMP_LIMITS` | Serve oversized page requests at the tool's cap and report the adjustment. Set `false` to advertise and enforce a strict maximum in the input schema. | `true` |
 | `FCC_MIRROR_ENABLED` | Serve covered June 2021 Form 477 data from the local SQLite mirror. | `false` |
 | `FCC_MIRROR_PATH` | Directory holding the mirror SQLite files. | `data/fcc-mirror` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
@@ -339,7 +344,7 @@ The Dockerfile defaults to HTTP transport and stateless session mode, logging to
 
 ### Local Form 477 mirror
 
-The local SQLite mirror indexes the final Form 477 filing from June 2021. The mirror is off by default. A full ingest pulls about 9 GB of source data and takes hours, so you can bootstrap just the states you query.
+The local SQLite mirror indexes the June 2021 Form 477 snapshot. The mirror is off by default. A full ingest pulls about 9 GB of source data and takes hours, so you can bootstrap just the states you query.
 
 ```sh
 bun run mirror:init -- --states 11,53   # specific states by 2-digit FIPS (11 = DC, 53 = WA)
@@ -353,7 +358,7 @@ Then set `FCC_MIRROR_ENABLED=true`. In Docker, run the same scripts with `docker
 - Earlier Area Tables and geography names use FCC Open Data. Standalone geography discovery uses the 2021 lookup, and area tools use the requested filing year for name resolution. Coverage statistics remain available when a name lookup fails.
 - Existing mirror files gain `frn` and `dbaName` metadata as legacy offerings are read. Confirmed values and source blanks are saved locally. If FCC Open Data is temporarily unavailable, local offerings still return with a notice and the missing metadata can be retried on a later read.
 - `mirror:verify` reports the provider dimension as derived, alongside its row count and integrity check. Use the state roster and full-corpus marker to check coverage.
-- Mirror name search matches word prefixes (`comc` finds "Comcast") where the live API matches any substring (`mcast`), so a mid-word fragment can return fewer results.
+- Provider names use a case-insensitive literal substring, including punctuation and interior fragments such as `mcast` in Comcast. On an existing mirror, run `mirror:init` to rebuild filed aliases from local deployment rows and refresh the provider summary for upload tiers.
 - The ingest is idempotent and resumes an interrupted run from its saved cursor. Set `FCC_OPENDATA_APP_TOKEN` first for a full ingest. Bun uses the built-in `bun:sqlite`; Node.js needs the optional `better-sqlite3` peer dependency.
 
 ## Project structure

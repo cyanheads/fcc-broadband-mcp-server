@@ -95,10 +95,38 @@ describe('findUnderservedTool', () => {
     expect(JSON.stringify(end.content)).toContain('exhausted');
     expect(JSON.stringify(end.content)).not.toContain('No underserved areas found');
   });
+
+  it('reports a clamp without continuation when the complete ranking fits', async () => {
+    const result = await runToolContract(findUnderservedTool, { limit: 1001 });
+    const page = result.structuredContent as { areas: { rank: number }[]; notice: string };
+    expect(page.areas.map(({ rank }) => rank)).toEqual([1, 2, 3]);
+    expect(page).not.toHaveProperty('nextOffset');
+    expect(page.notice).toContain('Requested limit 1001 exceeds the page cap of 1000');
+    expect(JSON.stringify(result.content)).toContain(page.notice);
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetAreaStatsByType.mockResolvedValue(scan(MOCK_STATS));
     mockGetGeographyNames.mockResolvedValue(new Map());
+  });
+
+  it('uses CBSA state membership and discloses unknown membership alongside paging', async () => {
+    mockGetAreaStatsByType.mockResolvedValue({
+      ...scan(MOCK_STATS),
+      cbsaMembership: { names: new Map([['28071', 'A metro, MS']]), unresolvedIds: ['37770'] },
+    });
+    const result = await runToolContract(findUnderservedTool, {
+      geography_type: 'cbsa',
+      state: 'MS',
+      limit: 1,
+    });
+    const [options] = mockGetAreaStatsByType.mock.calls[0]!;
+    expect(options).toMatchObject({ cbsaState: 'MS' });
+    expect(options).not.toHaveProperty('stateFipsPrefix');
+    for (const fragment of ['whole CBSA', '37770', 'Continue with offset=1']) {
+      expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(fragment));
+      expect(JSON.stringify(result.content)).toContain(fragment);
+    }
   });
 
   it.each([
@@ -421,6 +449,7 @@ describe('findUnderservedTool', () => {
       ['28049'],
       expect.anything(),
       '2021-06-30',
+      expect.objectContaining({ unavailableIds: expect.any(Set) }),
     );
   });
 
@@ -460,7 +489,7 @@ describe('findUnderservedTool', () => {
       geographyType: 'county',
       speedDownMbps: 25,
       urbanRuralFilter: 'R',
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = findUnderservedTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -486,7 +515,7 @@ describe('findUnderservedTool', () => {
       geographyType: 'county',
       speedDownMbps: 25,
       urbanRuralFilter: 'R',
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = findUnderservedTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -575,6 +604,9 @@ describe('findUnderservedTool', () => {
     });
 
     it('adds no truncation or scan lines when there is nothing to disclose', async () => {
+      mockGetGeographyNames.mockResolvedValue(
+        new Map(MOCK_STATS.map(({ id }) => [id, `County ${id}`])),
+      );
       const markdown = await renderMarkdown({ geography_type: 'county' });
       expect(markdown).not.toContain('List truncated');
       expect(markdown).not.toContain('Areas shown');

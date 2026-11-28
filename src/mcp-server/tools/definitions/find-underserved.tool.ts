@@ -16,16 +16,22 @@ import {
   AREA_TECH_FILTERS,
 } from '@/services/open-data/area-filters.js';
 import { STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
+import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
+import { pageLimit } from '../page-limit.js';
 
-export const findUnderservedTool = tool('fcc_find_underserved', {
+const TOOL_NAME = 'fcc_find_underserved';
+// A 1,000-area page can require 20 sequential name batches under the lookup deadline.
+const page = pageLimit(TOOL_NAME, 1_000, 20);
+
+export const findUnderservedTool = tool(TOOL_NAME, {
   title: 'Find Underserved Areas',
   description:
     'Finds geographic areas with limited or no broadband coverage at a given speed threshold, ranked by unserved population. ' +
     'Supports historical population screening and broadband equity research; it cannot establish current BEAD eligibility or address service. ' +
     'Accepts a state abbreviation to narrow scope or runs nationwide. ' +
     'Defaults to rural areas where underservice is most concentrated. ' +
-    'Uses historical FCC Form 477 filings (June 2021 by default).',
+    'Uses historical FCC Form 477 filings (June 2021 by default). Follow nextOffset with the same filters until it is absent.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -35,7 +41,7 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
       .regex(/^[A-Z]{2}$/)
       .optional()
       .describe(
-        '2-letter USPS state or territory code (e.g., "WY", "MS", "PR") to limit scope. An unrecognized code is rejected, not ignored. Omit for nationwide search — returns top areas only.',
+        '2-letter USPS state or territory code (e.g., "WY", "MS", "PR") to limit scope. For CBSA, matches any state named in the filing-year title and uses figures for the whole CBSA. An unrecognized code is rejected. Omit for nationwide search.',
       ),
     geography_type: z
       .enum(['county', 'cd', 'place', 'cbsa'])
@@ -68,13 +74,7 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
       .min(0)
       .default(0)
       .describe('Number of globally ranked matching areas to skip.'),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .default(20)
-      .describe('Maximum number of areas to return, ranked by unserved population (descending).'),
+    limit: page.input,
   }),
 
   output: z.object({
@@ -207,6 +207,7 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
   ],
 
   async handler(input, ctx) {
+    const { limit, notice: clampNotice } = page.apply(input.limit, ctx);
     ctx.log.info('fcc_find_underserved', {
       state: input.state,
       geographyType: input.geography_type,
@@ -237,7 +238,9 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
         techFilter: input.tech_filter,
         speedDown: input.speed_down,
         urbanRuralFilter: input.urban_rural_filter,
-        ...(stateFipsPrefix !== undefined ? { stateFipsPrefix } : {}),
+        ...(input.geography_type === 'cbsa'
+          ? input.state && { cbsaState: input.state }
+          : stateFipsPrefix && { stateFipsPrefix }),
       },
       requestCtx,
     );
@@ -248,7 +251,7 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
     filtered.sort((a, b) => b.noCoverage - a.noCoverage || a.id.localeCompare(b.id));
 
     const totalFound = filtered.length;
-    const limited = filtered.slice(input.offset, input.offset + input.limit);
+    const limited = filtered.slice(input.offset, input.offset + limit);
     const nextOffset =
       input.offset + limited.length < totalFound ? input.offset + limited.length : undefined;
 
@@ -270,7 +273,15 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
      * Every notice source lands in the single `notice` field (ctx.enrich.truncated
      * routes through it too, last-wins), so compose one string and emit it once.
      */
-    const notices: string[] = [];
+    const notices = clampNotice ? [clampNotice] : [];
+    if (scan.cbsaMembership) {
+      notices.push('Counts cover the whole CBSA, including any portions in other states.');
+      if (scan.cbsaMembership.unresolvedIds.length > 0) {
+        notices.push(
+          `State membership could not be determined from the FCC filing-year titles for these CBSA GEOIDs, so they were excluded: ${scan.cbsaMembership.unresolvedIds.join(', ')}.`,
+        );
+      }
+    }
     const listTruncated = nextOffset !== undefined;
     if (listTruncated) {
       notices.push(
@@ -301,37 +312,33 @@ export const findUnderservedTool = tool('fcc_find_underserved', {
         }`,
       );
     }
+    const ids = limited.map((s) => s.id);
+    const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
+    const names =
+      scan.cbsaMembership?.names ??
+      (ids.length > 0
+        ? await readOptionalNames(
+            () =>
+              service.getGeographyNames(
+                input.geography_type,
+                ids,
+                requestCtx,
+                input.as_of_date,
+                availability,
+              ),
+            ids,
+            availability,
+            requestCtx.signal,
+          )
+        : undefined) ??
+      new Map<string, string>();
+    notices.push(...geographyNameNotices(ids, names, availability.unavailableIds));
     const notice = notices.join(' ');
     if (listTruncated) {
-      ctx.enrich.truncated({ shown: limited.length, cap: input.limit, guidance: notice });
+      ctx.enrich.truncated({ shown: limited.length, cap: limit, guidance: notice });
     } else if (notice) {
       ctx.enrich.notice(notice);
     }
-
-    if (limited.length === 0) {
-      return {
-        offset: input.offset,
-        areas: [],
-        geographyType: input.geography_type,
-        speedDownMbps: parseFloat(input.speed_down),
-        urbanRuralFilter: input.urban_rural_filter,
-        ...areaVintage(input.as_of_date),
-      };
-    }
-
-    /** Resolve names only after ranking and limiting; unavailable names may be omitted, but caller cancellation ends the call. */
-    const names = await service
-      .getGeographyNames(
-        input.geography_type,
-        limited.map((s) => s.id),
-        requestCtx,
-        input.as_of_date,
-      )
-      .catch((error: unknown) => {
-        if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
-          throw error;
-        return new Map<string, string>();
-      });
 
     const areas = limited.map((s, i) => {
       const coveragePct = s.total > 0 ? ((s.total - s.noCoverage) / s.total) * 100 : 0;

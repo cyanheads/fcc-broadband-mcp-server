@@ -47,6 +47,13 @@
           "default": "false"
         },
         {
+          "name": "FCC_CLAMP_LIMITS",
+          "description": "Serve an oversized page request at the tool cap. Set false for strict page limits.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "FCC_MIRROR_PATH",
           "description": "Directory holding the Form 477 mirror SQLite files.",
           "format": "string",
@@ -102,6 +109,13 @@
           "format": "string",
           "isRequired": false,
           "default": "false"
+        },
+        {
+          "name": "FCC_CLAMP_LIMITS",
+          "description": "Serve an oversized page request at the tool cap. Set false for strict page limits.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "FCC_MIRROR_PATH",

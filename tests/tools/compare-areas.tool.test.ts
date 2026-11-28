@@ -242,6 +242,64 @@ describe('compareAreasTool', () => {
   });
 
   describe('sort direction (rank 1 = worst)', () => {
+    it.each([
+      ['unserved_pct', 'unservedPct', 3.1],
+      ['coverage_pct', 'coveragePct', 96.9],
+      ['competitive_pct', 'competitivePct', 0],
+    ] as const)(
+      'ranks close %s rates before rounding for display',
+      async (sortBy, field, value) => {
+        mockGetAreaStatsBatch.mockResolvedValue([
+          {
+            ...MOCK_STATS[0],
+            id: '21',
+            noCoverage: 137_483,
+            twoProviders: 10,
+            threeOrMore: 0,
+            total: 4_477_217,
+          },
+          {
+            ...MOCK_STATS[1],
+            id: '47',
+            noCoverage: 215_243,
+            twoProviders: 1,
+            threeOrMore: 0,
+            total: 6_886_674,
+          },
+        ]);
+        const result = await runToolContract(compareAreasTool, {
+          geography_type: 'state',
+          geography_ids: ['21', '47'],
+          sort_by: sortBy,
+        });
+        expect(result.structuredContent).toMatchObject({
+          areas: [
+            { id: '47', rank: 1, [field]: value },
+            { id: '21', rank: 2, [field]: value },
+          ],
+        });
+        expect(JSON.stringify(result.content)).toContain('| 1 | 47 |');
+      },
+    );
+
+    it.each([false, true])('breaks exact ratio ties by ID (reversed=%s)', async (reversed) => {
+      const stats = [
+        { ...MOCK_STATS[0], id: '47', noCoverage: 60, total: 200 },
+        { ...MOCK_STATS[1], id: '21', noCoverage: 30, total: 100 },
+      ];
+      mockGetAreaStatsBatch.mockResolvedValue(reversed ? stats.reverse() : stats);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'state',
+        geography_ids: ['47', '21'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        areas: [
+          { id: '21', rank: 1, unservedPct: 30 },
+          { id: '47', rank: 2, unservedPct: 30 },
+        ],
+      });
+    });
+
     /** Run a comparison over SORT_STATS and return the resulting GEOID order. */
     async function rankedIds(sortBy: string): Promise<string[]> {
       mockGetAreaStatsBatch.mockResolvedValue(SORT_STATS);
@@ -343,18 +401,44 @@ describe('compareAreasTool', () => {
     expect(mockGetAreaStatsBatch).not.toHaveBeenCalled();
   });
 
-  it('leaves tribal geography_ids unvalidated', async () => {
-    mockGetAreaStatsBatch.mockResolvedValue(
-      MOCK_STATS.map((s, i) => ({ ...s, id: ['T010', 'T02'][i] ?? s.id, type: 'tribal' })),
-    );
+  it('validates tribal GEOIDs and discloses well-formed IDs without rows', async () => {
+    mockGetAreaStatsBatch.mockResolvedValue([{ ...MOCK_STATS[0], id: '2430R', type: 'tribal' }]);
     const ctx = createMockContext({ errors: compareAreasTool.errors });
+    await expect(
+      compareAreasTool.handler(
+        compareAreasTool.input.parse({
+          geography_type: 'tribal',
+          geography_ids: ['Seattle', 'T010'],
+        }),
+        ctx,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_geography_id_shape' } });
+    expect(mockGetAreaStatsBatch).not.toHaveBeenCalled();
     const input = compareAreasTool.input.parse({
       geography_type: 'tribal',
-      geography_ids: ['T010', 'T02'],
+      geography_ids: ['2430R', '9999T'],
     });
     const result = await compareAreasTool.handler(input, ctx);
-    expect(result.areas).toHaveLength(2);
-    expect(mockGetAreaStatsBatch).toHaveBeenCalled();
+    expect(result.areas.map((area) => area.id)).toEqual(['2430R']);
+    expect(result.unmatchedIds).toEqual(['9999T']);
+  });
+
+  it('preserves matching tribal areas when another submitted ID is malformed', async () => {
+    mockGetAreaStatsBatch.mockResolvedValue([{ ...MOCK_STATS[0], id: '2430R', type: 'tribal' }]);
+    const result = await runToolContract(compareAreasTool, {
+      geography_type: 'tribal',
+      geography_ids: ['2430R', 'T010'],
+    });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      areas: [{ id: '2430R' }],
+      unmatchedIds: ['T010'],
+    });
+    expect(mockGetAreaStatsBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ geographyIds: ['2430R'] }),
+      expect.anything(),
+    );
+    expect(JSON.stringify(result.content)).toContain('T010');
   });
 
   it('resolves geography names into rows and format output', async () => {
@@ -439,7 +523,7 @@ describe('compareAreasTool', () => {
         },
       ],
       totalAreas: 1,
-      dataVintage: 'June 2021 (last Form 477 filing period)',
+      dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = compareAreasTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
@@ -478,7 +562,7 @@ describe('compareAreasTool', () => {
           },
         ],
         totalAreas: 1,
-        dataVintage: 'June 2021 (last Form 477 filing period)',
+        dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
       };
     }
 

@@ -15,9 +15,11 @@ import {
   type Form477Stores,
   FULL_SCOPE,
   listCovered,
+  providerAliasesReady,
+  providerSummaryUploadReady,
 } from '@/services/open-data/mirror/stores.js';
 
-/** Writes the mirror's coverage and integrity report. Returns false if any store failed its integrity check. */
+/** Reports coverage and integrity, including whether full-mirror provider data is ready. */
 export async function verifyMirror(
   stores: Form477Stores,
   writeLine: (line: string) => void,
@@ -46,13 +48,25 @@ export async function verifyMirror(
       (coveredStates.map((f) => `${f}=${STATE_FIPS_TO_ABBR[f] ?? '?'}`).join(' ') || 'none'),
   );
   writeLine(`Full-corpus marker: ${full ? 'present' : 'absent'}`);
+  const [aliasesReady, uploadReady] = await Promise.all([
+    providerAliasesReady(stores),
+    providerSummaryUploadReady(stores.providerSummary),
+  ]);
+  writeLine(
+    `Provider aliases and markets: ${aliasesReady ? 'ready' : 'pending (run mirror:init to repair from local deployment rows)'}`,
+  );
+  writeLine(
+    `Upload tiers: ${uploadReady ? 'ready' : 'pending (run mirror:init to import provider summary)'}`,
+  );
   writeLine(
     full
-      ? 'The mirror covers June 2021 block, area and provider data nationwide.'
+      ? aliasesReady && uploadReady
+        ? 'The mirror covers June 2021 block, area and provider data nationwide.'
+        : 'The mirror covers June 2021 block and area data nationwide. Provider queries for pending data use FCC Open Data.'
       : 'The mirror covers June 2021 block and area data in the listed states. Provider queries and areas without a state prefix use FCC Open Data until full coverage.',
   );
   writeLine('Earlier Area Tables and geography names use FCC Open Data.');
-  return ok;
+  return ok && (!full || (aliasesReady && uploadReady));
 }
 
 if (import.meta.main) {

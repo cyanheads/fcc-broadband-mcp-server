@@ -4,7 +4,7 @@ description: Use fcc_* tools for multi-step broadband gap research, rural or tri
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -29,7 +29,7 @@ Keep every identifier as a string and carry its geography type or source alongsi
 3. Check the requested and returned technology views before reusing a baseline across tools or the geography summary resource. Establish whether satellite is included in each view. Technology combinations overlap, so do not sum separate views into a total.
 4. Inspect population totals and notices before interpreting a zero percentage. An empty requested segment has no population to assess; it does not establish that residents are fully served or unserved. Keep a missing geography distinct from an empty segment.
 5. Check pagination, unmatched-ID guidance, and truncation notices before claiming a statewide ranking or exhaustive provider roster. A sampled provider search remains incomplete even after its returned pages are exhausted; a company absent from that sample is not proven absent from the region.
-6. Keep company-wide evidence separate from local evidence. Provider-search filters select matching companies, while their returned state and technology footprints and fcc_get_provider population figures are national. One sampled census block cannot establish every provider serving a county.
+6. Keep company-wide evidence separate from local evidence. Provider-search filters select matching companies, while their returned state and technology footprints and fcc_get_provider population figures are national. One sampled census block cannot establish every provider serving a county. For a county roster, use its five-digit GEOID as `county_fips` in fcc_search_providers. Set `market` to `consumer` or `business` when needed. Presence in one block qualifies a company for the county result.
 
 ## Core chain
 
@@ -45,8 +45,8 @@ For urban/rural or tribal/non-tribal analysis, compare segments within the same 
 
 ### Investigate a provider
 
-Find the holding company by name with fcc_search_providers, then inspect its profile with fcc_get_provider. If a name-plus-technology search is empty, search the name alone before concluding the company lacks that technology: acquired brands can file under different names within one holding company. Read the company's complete returned technology footprint, and use block availability for local offerings. Deployment technology lists can exceed profile technology lists because profiles count technologies with reported covered population.
+Find the holding company by name with fcc_search_providers, then inspect its profile with fcc_get_provider. If a name-plus-technology search is empty, search the name alone before concluding the company lacks that technology: acquired brands can file under different names within one holding company. Read the company's complete returned technology footprint, and use block availability for local offerings. Deployment technology lists can exceed profile technology lists because profiles count technologies with reported covered population. Read download and upload tiers separately. A count at 100 Mbps down and another at 10 Mbps up do not identify the population meeting both.
 
 ### Move to newer evidence
 
-Call fcc_list_filing_periods with `include_bdc: true` and check `hasBdcCredentials`. If credentials are unavailable, stop the BDC chain. Otherwise select a returned BDC date, then use fcc_list_downloads to discover the relevant files and exhaust manifest continuation. The result supplies file metadata and download URLs. Read the files to analyze their coverage.
+Call fcc_list_filing_periods with `include_bdc: true` and check `hasBdcCredentials`. If credentials are unavailable, stop the BDC chain. Select a BDC row for the desired availability or challenge release and pass its date and data type together to fcc_list_downloads. Follow manifest continuation. Use the FCC's required authentication headers when retrieving a file from its download URL.
