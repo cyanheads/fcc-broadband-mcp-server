@@ -41,8 +41,15 @@ describe('deployment catalog', () => {
       as_of_date: '2024-06-30',
     });
     expect(app.landing).toEqual({ requireAuth: false });
+    expect(app.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
     expect(app.instructions).toContain('December 2016');
     expect(app.instructions).toContain('as_of_date');
+    expect(app.instructions).toContain('include_history=true');
+    expect(app.instructions).toContain('boundaryBlocks');
+    expect(app.instructions).toContain('fcc_get_provider');
+    expect(app.instructions).toContain('fcc_search_geographies');
   });
 
   it('initializes all service accessors and closes them through the captured lifecycle callbacks', async () => {

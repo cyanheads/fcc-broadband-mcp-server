@@ -6,16 +6,16 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `fcc_search_geographies` | Discover distinct 2021 state, county, congressional district, place, CBSA, and tribal GEOIDs by literal name substring; stable offset paging with one-row lookahead. | `name`, `geography_type`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
-| `fcc_search_availability` | Queries June 2021 broadband offerings at a census block, filtered by technology and speed threshold. Returns filing numbers, FCC Registration Numbers and DBA names when available, and advertised consumer bandwidth where reported. Use `fcc_geocode_block` to obtain a 15-digit 2010 census block FIPS code from coordinates. | `block_fips`, `tech_filter`, `min_speed_down`, `consumer` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_get_coverage_summary` | Returns population with zero, one, two, or three-plus providers at a given speed threshold, split by urban/rural and tribal/non-tribal, for one geography and filing date. Supports state, county, congressional district, census place, CBSA, tribal area, and national level. | `geography_type`, `geography_id`, `as_of_date`, `tech_filter`, `speed_down`, `urban_rural_filter`, `tribal_filter` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_compare_areas` | Compares historical broadband coverage metrics across geographies of the same type in one filing, worst first. | `geography_type`, `geography_ids`, `compare_all_states`, `as_of_date`, `tech_filter`, `speed_down`, `sort_by` | `readOnlyHint: true, openWorldHint: false` |
+| `fcc_search_geographies` | Discover distinct state, county, congressional district, place, CBSA, and tribal GEOIDs by folded literal name substring for a Form 477 filing year (2016–2021, default 2021); stable offset paging with one-row lookahead. | `name`, `geography_type`, `as_of_date`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_search_availability` | Queries June 2021 broadband offerings for one census block or a batch of up to 100 distinct 2010 census blocks (`remainingBlocks` for overflow), filtered by technology and speed threshold. Returns per-block summaries, filing numbers, FCC Registration Numbers and DBA names when available, and advertised consumer bandwidth where reported, in deterministic order. Use `fcc_geocode_block` to obtain 15-digit 2010 census block FIPS codes from coordinates. | `block_fips`, `tech_filter`, `min_speed_down`, `consumer` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_get_coverage_summary` | Returns population with zero, one, two, or three-plus providers at a given speed threshold, split by urban/rural and tribal/non-tribal, for one geography and filing date, with optional ten-filing history. Supports state, county, congressional district, census place, CBSA, tribal area, and national level. | `geography_type`, `geography_id`, `as_of_date`, `tech_filter`, `speed_down`, `urban_rural_filter`, `tribal_filter`, `include_history` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_compare_areas` | Compares historical broadband coverage metrics across geographies of the same type in one filing, worst first, with optional urban/rural and tribal segment filters. | `geography_type`, `geography_ids`, `compare_all_states`, `as_of_date`, `tech_filter`, `speed_down`, `urban_rural_filter`, `tribal_filter`, `sort_by` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
 | `fcc_search_providers` | Finds holding companies with matching deployment filings and returns their national footprints. A full mirror answers completely. The live path discloses when the scan reached its ceiling. | `name_search`, `state`, `county_fips`, `market`, `tech_filter`, `offset`, `limit` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
-| `fcc_get_provider` | Returns a national-level coverage profile for a specific holding company (by `hoconum`): technologies deployed and the population covered at each separate download and upload speed tier, taken from the provider summary table's all-technology roll-up. | `hoconum` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_find_underserved` | Ranks historical broadband gaps by unserved population in one filing, statewide or nationwide. Defaults to rural areas and excludes satellite. | `state`, `geography_type`, `as_of_date`, `speed_down`, `tech_filter`, `min_unserved_pop`, `urban_rural_filter`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_geocode_block` | Converts a latitude/longitude coordinate to a census block FIPS code (15-digit), county FIPS, county name, state FIPS, state code, and state name. Required prerequisite for `fcc_search_availability` since the broadband dataset is indexed by census block, not address. Uses FCC's public Geo API — no auth required. | `latitude`, `longitude` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
-| `fcc_list_filing_periods` | Lists June 2015–June 2021 Form 477 filing periods and marks accepted Area Table dates with `areaCoverageAvailable`. With credentials, it also lists June 2022 and later BDC dates for `fcc_list_downloads`. | `include_bdc` | `readOnlyHint: true, openWorldHint: false` |
-| `fcc_list_downloads` | Lists downloadable BDC data files for a specific as-of date — fixed availability by state and provider, mobile coverage, and challenge data — with file metadata (provider, state, technology, record count). Download URLs are included for each file. Requires BDC API credentials. | `as_of_date`, `data_type`, `state`, `provider_name`, `technology_type` | `readOnlyHint: true, openWorldHint: false` |
+| `fcc_get_provider` | Returns a national-level coverage profile for a specific holding company (by `hoconum`) across ten Form 477 filings (December 2016–June 2021): technologies deployed, all-technology rollup download/upload tiers, and per-technology (`technologyPopulation`) breakdowns. | `hoconum`, `as_of_date` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_find_underserved` | Ranks historical broadband gaps by unserved population or share in one filing, statewide or nationwide (counties, CDs, places, CBSAs, and nationwide tribal areas). Defaults to rural areas and excludes satellite. | `state`, `geography_type`, `as_of_date`, `speed_down`, `tech_filter`, `min_unserved_pop`, `urban_rural_filter`, `tribal_filter`, `sort_by`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_geocode_block` | Converts a latitude/longitude coordinate to a 2010 census block FIPS code (15-digit), optional `boundaryBlocks` when on a block boundary (`showall=true`), county FIPS, county name, state FIPS, state code, and state name. Required prerequisite for `fcc_search_availability` since the broadband dataset is indexed by census block, not address. Uses FCC's public Geo API — no auth required. | `latitude`, `longitude` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_list_filing_periods` | Lists June 2015–June 2021 Form 477 filing periods and marks accepted Area Table and `fcc_get_provider` dates with `areaCoverageAvailable`. With credentials, it also lists June 2022 and later BDC dates for `fcc_list_downloads`. | `include_bdc` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
+| `fcc_list_downloads` | Lists downloadable BDC data files for a specific as-of date — fixed availability by state and provider, mobile coverage, and challenge data — with file metadata (provider, state, technology, record count). Download URLs are included for each file. Requires BDC API credentials. | `as_of_date`, `data_type`, `category`, `technology_type`, `state`, `provider_name`, `limit`, `offset` | `readOnlyHint: true, openWorldHint: false, idempotentHint: true` |
 
 ### Resources
 
@@ -40,7 +40,7 @@
 
 `fcc-broadband-mcp-server` wraps three FCC data sources:
 
-1. **Form 477 public data via FCC Open Data (Socrata)** — June 2021 block deployments and provider data, plus pre-aggregated Area Tables for ten filings from December 2016 through June 2021. Public and credential-free.
+1. **Form 477 public data via FCC Open Data (Socrata)** — June 2021 block deployments and provider search, plus pre-aggregated Area Tables and paired Provider/Deployment Tables for ten filings from December 2016 through June 2021. Public and credential-free.
 
 2. **BDC Public Data API (`bdc.fcc.gov/api/public/map/`)** — post-2022 Broadband Data Collection filing periods and bulk download manifests. Requires account-based auth (email + hash token from broadbandmap.fcc.gov "Manage API Access"). Powers `fcc_list_filing_periods` and `fcc_list_downloads`. Note: BDC data is only accessible as bulk CSV downloads, not row-queryable via API.
 
@@ -56,7 +56,7 @@ The digital divide and broadband equity angle is the dominant use case: an agent
 - BDC download tools (`fcc_list_filing_periods` with `include_bdc=true`, `fcc_list_downloads`) require a free FCC user account at broadbandmap.fcc.gov; credentials provided via env vars
 - No write operations — all data is ISP-reported and read-only
 - Geographic queries use FIPS codes; `fcc_geocode_block` bridges from coordinates and `fcc_search_geographies` resolves names for every non-national geography type
-- Filing discovery lists Form 477 dates from June 2015. Area Table queries accept December 2016–June 2021 filings. BDC file manifests start in June 2022
+- Filing discovery lists Form 477 dates from June 2015. Area Table and provider-profile queries accept December 2016–June 2021 filings. BDC file manifests start in June 2022
 - Data is US federal government public domain (17 USC §105) — safe to distribute and cache
 - Rate limits: Socrata is generous for reasonable use; FCC Geo API has no documented limit; BDC API is 10 calls/min per account
 
@@ -105,7 +105,9 @@ Each step is independently testable.
 
 ## Tool Detail
 
-`fcc_get_coverage_summary`, `fcc_compare_areas`, and `fcc_find_underserved` share `areaFilingDateInput`. The enum accepts the ten Area Table dates and defaults to `2021-06-30`. Unsupported dates fail as `invalid_arguments` before any Area Table read. For older filings, `dataVintage` is the selected ISO date. The latest filing retains `June 2021 (latest Form 477 snapshot served here)`. A `vintageNotice` accompanies filings before December 2020 in both response surfaces, including empty rankings.
+`fcc_get_coverage_summary`, `fcc_compare_areas`, `fcc_find_underserved`, `fcc_search_geographies`, and `fcc_get_provider` share `areaFilingDateInput`. The enum accepts the ten Form 477 dates (`2016-12-31`–`2021-06-30`) and defaults to `2021-06-30`. Unsupported dates fail as `invalid_arguments` before any read. For older filings, `dataVintage` is the selected ISO date (or the 4-digit filing year in `fcc_search_geographies`). The latest filing retains `June 2021 (latest Form 477 snapshot served here)`. A `vintageNotice` accompanies filings before December 2020 (and multi-filing coverage histories) in both response surfaces, including empty rankings; `fcc_get_provider` emits a provider-scoped `vintageNotice`.
+
+Optional string and enum inputs use `blankAsUnset` (and `geography_ids` uses `blankOrEmptyArrayAsUnset`) so form clients sending `""` or `[]` resolve them as unset without changing the advertised JSON Schema. Two-letter `state` inputs accept uppercase or lowercase USPS codes (`^[A-Za-z]{2}$`) and normalize to uppercase before validation and echo.
 
 ### `fcc_get_coverage_summary`
 
@@ -113,22 +115,15 @@ Each step is independently testable.
 ```ts
 {
   geography_type: z.enum(['nation', 'state', 'county', 'cd', 'place', 'cbsa', 'tribal'])
-    .describe('Geographic aggregation level. "nation" = US-wide totals (id not needed). "cd" = congressional district. "place" = census-designated place. "cbsa" = core-based statistical area (metro area). "tribal" = tribal land area.'),
-  geography_id: z.string().optional()
-    .describe('FIPS GEOID for the geography. State: 2-digit (e.g., "06" for California). County: 5-digit (e.g., "06037" for LA County). Congressional district: 4-digit state+district (e.g., "0601"). CBSA: 5-digit code. Omit for nation-level queries.'),
+    .describe('Geographic aggregation level. "nation" = US-wide totals (geography_id not needed). "cd" = congressional district. "place" = census-designated place. "cbsa" = core-based statistical area (metro area). "tribal" = tribal land area.'),
+  geography_id: blankAsUnset(z.string().optional(), /* GEOID per type; omit for nation */),
   as_of_date: areaFilingDateInput,
-  tech_filter: z.enum(AREA_TECH_FILTERS)
-    .default('acfow')
-    .describe(AREA_TECH_DESCRIPTION),
-  speed_down: z.enum(['0.2', '4', '10', '25', '100', '250', '1000'])
-    .default('25')
-    .describe(AREA_SPEED_DESCRIPTION),
-  urban_rural_filter: z.enum(['all', 'R', 'U'])
-    .default('all')
-    .describe('Filter to urban ("U") or rural ("R") areas only, or "all" for both combined.'),
-  tribal_filter: z.enum(['all', 'T', 'N'])
-    .default('all')
-    .describe('Filter to tribal ("T") or non-tribal ("N") areas. Use "T" to assess Native American connectivity gaps.'),
+  tech_filter: blankAsUnset(z.enum(AREA_TECH_FILTERS).default('acfow'), AREA_TECH_DESCRIPTION),
+  speed_down: blankAsUnset(z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'), AREA_SPEED_DESCRIPTION),
+  urban_rural_filter: blankAsUnset(z.enum(['all', 'R', 'U']).default('all'), AREA_URBAN_RURAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  tribal_filter: blankAsUnset(z.enum(['all', 'T', 'N']).default('all'), AREA_TRIBAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  include_history: z.boolean().default(false)
+    .describe('When true, also returns chronological (oldest-first) coverage totals across all ten Form 477 filings (December 2016 to June 2021). as_of_date still selects the main summary.'),
 }
 ```
 
@@ -157,12 +152,28 @@ Each step is independently testable.
   })).describe('Per-segment breakdown by urban/rural and tribal/non-tribal.'),
   dataVintage: z.string(),
   vintageNotice: vintageNoticeOutput,
+  history: z.array(z.object({
+    asOfDate: z.string(),
+    total: z.number(),
+    noCoverage: z.number(),
+    oneProvider: z.number(),
+    twoProviders: z.number(),
+    threeOrMore: z.number(),
+    unservedPct: z.number().optional(),
+    coveragePct: z.number().optional(),
+  })).optional(),
+  historyMissingDates: z.array(z.string()).optional(),
+  historyUnavailableDates: z.array(z.string()).optional(),
 }
 ```
 
+When `include_history` is `true`, the other nine filings are fetched under a 30-second history deadline alongside the main read: filings without Area Table rows for the geography land in `historyMissingDates`, timed-out or failed history reads land in `historyUnavailableDates`, `vintageNotice` and a Markdown table divider mark the December 2020 series discontinuity, and `cd`, `place`, `cbsa`, and `tribal` histories emit a boundary-change notice.
+
 **Error contract:**
-- `geography_not_found` (`NotFound`): No Area Table rows for the selected geography. Check the type's GEOID shape; use `fcc_search_geographies` to discover non-national identifiers. A requested demographic segment with no rows returns zero totals and a notice only after an unfiltered demographic query confirms the geography exists.
+- `coverage_timeout` (`Timeout`, retryable): Required coverage reads exceeded the shared 48-second deadline.
+- `geography_not_found` (`NotFound`): No Area Table rows for the selected geography in `as_of_date`. Names the filing date, notes that geography IDs can differ across filings, and points to `fcc_search_geographies` with `as_of_date` (noting some Area Table entries are absent from the lookup). A requested demographic segment with no rows returns zero totals and a notice only after an unfiltered demographic query confirms the geography exists.
 - `invalid_geography_combo` (`ValidationError`): `geography_id` omitted for a non-nation type, or `geography_type` is `nation` but `geography_id` provided.
+- `invalid_geography_id_shape` (`ValidationError`): `geography_id` does not match the shape required by `geography_type`.
 
 ---
 
@@ -171,8 +182,10 @@ Each step is independently testable.
 **Input schema:**
 ```ts
 {
-  block_fips: z.string().regex(/^\d{15}$/)
-    .describe('15-digit census block FIPS code on 2010 census boundaries (e.g., "530330081002024"). Obtain from fcc_geocode_block using address coordinates.'),
+  block_fips: z.union([
+    z.string().regex(/^\d{15}$/),
+    z.array(z.string().regex(/^\d{15}$/)).min(1),
+  ]).describe('One 15-digit 2010 census block FIPS code or a non-empty array of them (e.g., boundaryBlocks from fcc_geocode_block). Duplicates are collapsed preserving request order; up to 100 distinct blocks are read per call and overflow is returned in remainingBlocks.'),
   tech_filter: z.array(z.enum(TECH_CODES))
     .optional()
     .describe('Technology codes to filter, from the complete Form 477 taxonomy: 0=All other, 10=Asymmetric xDSL, 11=ADSL2, 12=VDSL, 20=Symmetric xDSL, 30=Other copper wireline, 40=Cable modem, 41=Cable modem DOCSIS 1/1.1/2.0, 42=Cable modem DOCSIS 3.0, 43=Cable modem DOCSIS 3.1, 50=Fiber to the end user, 60=Satellite, 70=Terrestrial fixed wireless, 90=Electric power line. Omit to return all technologies.'),
@@ -183,10 +196,10 @@ Each step is independently testable.
 }
 ```
 
-**Output:** `blockFips`, `totalProviders` counted by distinct `hoconum`, `dataVintage`, and provider offerings with `providerId` (the Form 477 filing number), `providerName`, optional `frn` (FCC Registration Number), optional `dbaName` (doing-business-as name), `holdingCompanyName`, `hoconum`, `stateAbbr`, `techCode`, `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `speedBasis`, `consumer`, and `business`. The filing number and FRN remain strings to preserve leading zeros. Blank or unresolved optional fields are omitted from both response surfaces.
+**Output:** Optional top-level `blockFips` (present only when one distinct block was requested), `blocks` (`{ blockFips, totalProviders, hasFiling }` in request order), `totalProviders` counted by distinct `hoconum` across all read blocks, optional `remainingBlocks` for overflow past 100 distinct blocks, `dataVintage`, and deterministically ordered `providers` (`sortDeploymentRecords` across live `$order=:id` / `$limit=50000` and mirror paths) with per-offering `blockFips`, `providerId` (the Form 477 filing number), `providerName`, optional `frn` (FCC Registration Number), optional `dbaName` (doing-business-as name), `holdingCompanyName`, `hoconum`, `stateAbbr`, `techCode`, `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `speedBasis`, `consumer`, and `business`. The filing number and FRN remain strings to preserve leading zeros. Blank or unresolved optional fields are omitted from both response surfaces.
 
 **Error contract:**
-- `block_not_found` (`NotFound`): No providers in the dataset for this census block. Block may be a non-residential area or have no reported coverage.
+- `block_not_found` (`NotFound`): No providers in the dataset for any queried census block when unfiltered. Filtered zero-match queries and multi-block calls where some blocks have no filings return a `notice` distinguishing unfiled blocks from filtered-out offerings.
 
 ---
 
@@ -196,13 +209,12 @@ Each step is independently testable.
 ```ts
 {
   name_search: z.string().optional()
-    .describe('Partial holding company name to search (case-insensitive). e.g., "Comcast", "T-Mobile", "Frontier". Omit to list all providers in a state.'),
-  state: z.string().regex(/^[A-Z]{2}$/).optional()
-    .describe('2-letter state abbreviation to limit results to providers serving that state.'),
+    .describe('Literal holding company name fragment. Matching ignores case, accents, curly quotes, dash variants, and repeated whitespace while keeping % and _ literal; abbreviations are not expanded ("Saint Louis" does not match "St. Louis").'),
+  state: blankAsUnset(z.string().regex(/^[A-Za-z]{2}$/).optional(), '2-letter state abbreviation (uppercased before checks/echo) to limit results to providers serving that state.'),
   tech_filter: z.array(z.enum(TECH_CODES)).optional()
     .describe('Technology codes to filter, from the complete Form 477 taxonomy (0, 10–12, 20, 30, 40–43, 50, 60, 70, 90). Omit for all technologies.'),
-  county_fips: z.string().regex(/^\d{5}$/).optional(),
-  market: z.enum(['consumer', 'business']).optional(),
+  county_fips: blankAsUnset(z.string().regex(/^\d{5}$/).optional(), 'Five-digit county FIPS GEOID.'),
+  market: blankAsUnset(z.enum(['consumer', 'business']).optional(), 'Filing market filter.'),
   limit: page.input, // Default 50, effective cap 200.
   offset: z.number().int().min(0).default(0)
     .describe('Zero-based start within matching companies.'),
@@ -215,24 +227,46 @@ Each step is independently testable.
 
 ---
 
+### `fcc_get_provider`
+
+**Input schema:**
+```ts
+{
+  hoconum: z.string().regex(/^\d+$/)
+    .describe('Holding company number from fcc_search_providers — digits only.'),
+  as_of_date: areaFilingDateInput,
+}
+```
+
+**Output:** `hoconum`, `holdingCompanyName`, `techCodes`, `techLabels`, all-technology rollup `speedTierPopulation` (`d_1` labeled `"0.2 Mbps or any"` through `d_8` `"1000 Mbps"`) and `uploadSpeedTierPopulation` (`u_1` `"0.2 Mbps or any"` through `u_9` `"1000 Mbps"`), per-technology `technologyPopulation` (aligned 1:1 with `techCodes`, excluding FCC rollup rows `all`, `adsl`, `cable`, and `other`; overlapping and non-additive across technologies), `dataVintage`, and provider-scoped `vintageNotice` for dates before `2020-12-31`. June 2021 reads from the local mirror when enabled and covered; earlier filings query the paired Provider and Deployment Tables (`PROVIDER_TABLE_BY_DATE` and `DEPLOYMENT_TABLE_BY_DATE`) live in parallel.
+
+---
+
 ### `fcc_compare_areas`
 
 **Input schema:**
 ```ts
 {
   geography_type: z.enum(['state', 'county', 'cd', 'place', 'cbsa', 'tribal']),
-  geography_ids: z.array(z.string()).min(2).optional()
-    .describe('FIPS GEOIDs to compare. The first 300 distinct IDs are queried; duplicates and excluded IDs are disclosed. For all 50 states plus DC, omit and set compare_all_states=true.'),
+  geography_ids: blankOrEmptyArrayAsUnset(
+    z.array(z.string()).min(2).optional(),
+    'FIPS GEOIDs to compare. The first 300 distinct IDs are queried; duplicates and excluded IDs are disclosed. For all 50 states plus DC, omit and set compare_all_states=true.',
+  ),
   compare_all_states: z.boolean().default(false)
     .describe('When true, compares all 50 states + DC. Overrides geography_ids. Useful for national ranking.'),
   as_of_date: areaFilingDateInput,
-  tech_filter: z.enum(AREA_TECH_FILTERS).default('acfow'),
-  speed_down: z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'),
-  sort_by: z.enum(['unserved_pct', 'unserved_pop', 'coverage_pct', 'competitive_pct'])
-    .default('unserved_pct')
-    .describe('Ranking field. "unserved_pct" = share of population without coverage. "unserved_pop" = raw headcount. "coverage_pct" = share with any coverage. "competitive_pct" = share with 2+ providers. Every option ranks worst-first, so rank 1 is the highest unserved share or headcount, or the lowest coverage or competitive share.'),
+  tech_filter: blankAsUnset(z.enum(AREA_TECH_FILTERS).default('acfow'), AREA_TECH_DESCRIPTION),
+  speed_down: blankAsUnset(z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'), AREA_SPEED_DESCRIPTION),
+  urban_rural_filter: blankAsUnset(z.enum(['all', 'R', 'U']).default('all'), AREA_URBAN_RURAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  tribal_filter: blankAsUnset(z.enum(['all', 'T', 'N']).default('all'), AREA_TRIBAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  sort_by: blankAsUnset(
+    z.enum(['unserved_pct', 'unserved_pop', 'coverage_pct', 'competitive_pct']).default('unserved_pct'),
+    'Ranking field. "unserved_pct" = share of population without coverage. "unserved_pop" = raw headcount. "coverage_pct" = share with any coverage. "competitive_pct" = share with 2+ providers. Every option ranks worst-first, so rank 1 is the highest unserved share or headcount, or the lowest coverage or competitive share.',
+  ),
 }
 ```
+
+Batch reads fetch unfiltered segment rows per batch and apply `urban_rural_filter` and `tribal_filter` in memory so matched geographies with zero population in the selected segment are reported in `emptySegmentIds` and omitted from ranking rather than misreported as `unmatchedIds` (when all matched IDs have empty segments, the tool succeeds with `areas: []`). `unmatchedIds` disclosures and `no_data_found` errors name the filing date and point to `fcc_search_geographies` with `as_of_date`.
 
 ---
 
@@ -241,29 +275,37 @@ Each step is independently testable.
 **Input schema:**
 ```ts
 {
-  state: z.string().regex(/^[A-Z]{2}$/).optional()
-    .describe('2-letter USPS state or territory code (e.g., "WY", "MS", "PR") to limit scope. An unrecognized code is rejected, not ignored. Omit for nationwide search — returns top areas only.'),
-  geography_type: z.enum(['county', 'cd', 'place', 'cbsa']).default('county')
-    .describe('Geographic granularity for historical coverage screening.'),
+  state: blankAsUnset(
+    z.string().regex(/^[A-Za-z]{2}$/).optional(),
+    '2-letter USPS state or territory code (uppercased before checks/echo) to limit scope. Cannot be combined with geography_type="tribal". An unrecognized code is rejected, not ignored. Omit for nationwide search.',
+  ),
+  geography_type: blankAsUnset(
+    z.enum(['county', 'cd', 'place', 'cbsa', 'tribal']).default('county'),
+    'Geographic granularity for historical coverage screening. "tribal" is nationwide only.',
+  ),
   as_of_date: areaFilingDateInput,
-  speed_down: z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'),
-  tech_filter: z.enum(AREA_TECH_FILTERS).default('acfow'),
+  speed_down: blankAsUnset(z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'), AREA_SPEED_DESCRIPTION),
+  tech_filter: blankAsUnset(z.enum(AREA_TECH_FILTERS).default('acfow'), AREA_TECH_DESCRIPTION),
   min_unserved_pop: z.number().int().min(0).default(1)
-    .describe('Minimum population with no coverage to include in results. Defaults to 1, which keeps fully covered areas out of a ranking of underserved ones. Set to 0 to rank every area regardless of unserved population, or higher to drop small gaps (e.g., 500 keeps only areas with at least 500 unserved residents).'),
-  urban_rural_filter: z.enum(['all', 'R', 'U']).default('R')
-    .describe('Defaults to rural ("R") — where underservice is most concentrated. Use "U" to find underserved urban areas (digital redlining research). Set to "all" for both.'),
+    .describe('Minimum population with no coverage to include in results. Defaults to 1, which keeps fully covered areas out of a ranking of underserved ones. Set to 0 to rank every populated area regardless of unserved population, or higher to drop small gaps (e.g., 500 keeps only areas with at least 500 unserved residents). Zero-population areas are always omitted.'),
+  urban_rural_filter: blankAsUnset(z.enum(['all', 'R', 'U']).default('R'), AREA_URBAN_RURAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  tribal_filter: blankAsUnset(z.enum(['all', 'T', 'N']).default('all'), AREA_TRIBAL_DESCRIPTION), // 2010 Census (SF-1) splits
+  sort_by: blankAsUnset(
+    z.enum(['unserved_pop', 'unserved_pct']).default('unserved_pop'),
+    '"unserved_pop" = rank by raw unserved population descending (default). "unserved_pct" = rank by unserved share descending (ties by unserved headcount descending, then GEOID ascending).',
+  ),
   limit: page.input, // Default 20, effective cap 1,000.
   offset: z.number().int().min(0).default(0),
 }
 ```
 
-Rank the complete computed match set before slicing, with GEOID tie-breaking and ranks continuing from `offset + 1`. `totalFound` counts matching areas before paging; follow `nextOffset` while present. Existing raw-scan truncation remains disclosed, and an exhausted page is distinct from no matching areas.
+Pairing `geography_type="tribal"` with `state` fails as `invalid_geography_combo`. Areas with zero population in the selected segment are omitted across all filters (including `min_unserved_pop: 0`). Output rows include `twoProviders`, `threeOrMore`, and `competitivePct`. Rank the complete computed match set before slicing — by `noCoverage` descending then GEOID ascending for `unserved_pop`, or by unserved share descending, `noCoverage` descending, then GEOID ascending for `unserved_pct` — with ranks continuing from `offset + 1`. Nationwide Area Table scans read up to 50,000 rows in one `$order=:id` request (`$limit: 50000`). `totalFound` counts matching areas before paging; follow `nextOffset` while present. Existing raw-scan truncation remains disclosed, and an exhausted page is distinct from no matching areas.
 
 ---
 
 ### `fcc_list_filing_periods`
 
-Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-to-dataset mapping as the three area tools. BDC rows carry the FCC's date and data type together. A single date can appear under both availability and challenge.
+Each Form 477 row carries `areaCoverageAvailable`, derived from `AREA_TABLE_BY_DATE` — the same ten filing dates (`2016-12-31`–`2021-06-30`) supported across both the three area tools and `fcc_get_provider`. BDC rows carry the FCC's date and data type together. A single date can appear under both availability and challenge.
 
 ---
 
@@ -274,14 +316,11 @@ Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-
 {
   as_of_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
     .describe('BDC as-of date in YYYY-MM-DD format (e.g., "2024-06-30"). Get valid dates from fcc_list_filing_periods.'),
-  data_type: z.enum(['availability', 'challenge']).default('availability')
-    .describe('"availability" = ISP-reported coverage files (by state and provider). "challenge" = consumer and government dispute records.'),
-  category: z.enum([...AVAILABILITY_CATEGORIES, ...CHALLENGE_CATEGORIES]).optional(),
-  technology_type: z.enum(['Fixed Broadband', 'Mobile Broadband', 'Mobile Voice']).optional(),
-  state: z.string().regex(/^[A-Z]{2}$/).optional()
-    .describe('Filter to one state\'s files.'),
-  provider_name: z.string().optional()
-    .describe('Partial provider holding company name to filter results.'),
+  data_type: blankAsUnset(z.enum(['availability', 'challenge']).default('availability'), /* availability or challenge */),
+  category: blankAsUnset(z.enum([...AVAILABILITY_CATEGORIES, ...CHALLENGE_CATEGORIES]).optional(), /* category per data_type */),
+  technology_type: blankAsUnset(z.enum(['Fixed Broadband', 'Mobile Broadband', 'Mobile Voice']).optional(), /* availability only */),
+  state: blankAsUnset(z.string().regex(/^[A-Za-z]{2}$/).optional(), 'Filter to one state\'s files (uppercased before filtering/echo).'),
+  provider_name: blankAsUnset(z.string().optional(), 'Partial provider holding company name (folded case/accents/curly quotes/dashes/whitespace; abbreviations not expanded).'),
   limit: page.input, // Default 50, effective cap 2,200.
   offset: z.number().int().min(0).default(0)
     .describe('Zero-based index of the first file to return, within the files matching the filters.'),
@@ -305,11 +344,11 @@ Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-
 
 | Dataset | Socrata ID | Content | Latest Served Filing Period |
 |:--------|:-----------|:--------|:-------------------|
-| Fixed Broadband Deployment (Jun 2021) | `jdr4-3q4p` | Block-level: provider × block × technology × speed. Also the source for provider name + `hoconum` crosswalk via `$group`. | Jun 2021 |
-| Area Tables | `AREA_TABLE_BY_DATE` in `src/services/open-data/area-filing-periods.ts` | Geography-level population by provider-count bracket, speed tier, urban/rural and tribal segment. The June 2020 entry uses Status V2. | Jun 2021 |
-| Provider Summary Table (Jun 2021) | `yd9y-6jqe` | Provider × tech covered population (national totals only, no state breakdown; no holding-company name column). `d_1`–`d_8` = download speed tiers (0.2/4/10/25/100/250/500/1000 Mbps). `u_1`–`u_9` = upload tiers. `tech` carries both individual Form 477 codes and the overlapping roll-ups `all`, `adsl`, `cable`, `other` — the `all` row is the non-overlapping national total, so rows must never be summed. | Jun 2021 |
-| Provider Geographic Footprint | `awrw-t4m8` | `hoconum` → bounding box only. Not a name crosswalk — names must come from `jdr4-3q4p`. | Updated |
-| Geography Lookup | `v5vt-e7vw` | GEOID → name, centroid lat/lng, bounding box. Standalone discovery selects `year='2021'`. Area-tool name resolution selects the filing year. | 2021 for standalone discovery |
+| Fixed Broadband Deployment | `jdr4-3q4p` (Jun 2021) + `DEPLOYMENT_TABLE_BY_DATE` in `src/services/open-data/area-filing-periods.ts` | Block-level: provider × block × technology × speed. June 2021 powers `fcc_search_availability` and `fcc_search_providers`; all ten filing tables supply `hoconum` → name lookups for `fcc_get_provider`. | Jun 2021 (10 filings for provider names) |
+| Area Tables | `AREA_TABLE_BY_DATE` in `src/services/open-data/area-filing-periods.ts` | Geography-level population by provider-count bracket, speed tier, urban/rural and tribal segment (2010 Census SF-1 splits). The June 2020 entry uses Status V2. | Jun 2021 |
+| Provider Summary Tables | `PROVIDER_TABLE_BY_DATE` in `src/services/open-data/area-filing-periods.ts` (`yd9y-6jqe` for Jun 2021) | Provider × tech covered population (national totals only, no state breakdown; no holding-company name column). `d_1`–`d_8` = download speed tiers (0.2 or any / 4 / 10 / 25 / 100 / 250 / 500 / 1000 Mbps). `u_1`–`u_9` = upload tiers (0.2 or any / 1 / 3 / 10 / 25 / 100 / 250 / 500 / 1000 Mbps). `tech` carries both individual Form 477 codes (returned as overlapping `technologyPopulation`) and the roll-ups `all`, `adsl`, `cable`, `other` — `all` is the non-overlapping national total, so rows must never be summed. The June 2020 entry uses Status V2. | Jun 2021 |
+| Provider Geographic Footprint | `awrw-t4m8` | `hoconum` → bounding box only. Not a name crosswalk — names must come from the filing's deployment table. | Updated |
+| Geography Lookup | `v5vt-e7vw` | GEOID → name, centroid lat/lng, bounding box. Both `fcc_search_geographies` and area-tool name resolution filter by the requested filing year (`2016`–`2021`, default `2021`) with no cross-year fallback. | 2021 (default) |
 
 ### Area Table Schema
 
@@ -318,8 +357,8 @@ Each Form 477 row carries `areaCoverageAvailable`, derived from the same filing-
 | `type` | `nation`, `state`, `county`, `cd`, `place`, `cbsa`, `tribal` | Geography level — `nation` uses `id='0'` |
 | `id` | FIPS GEOID string | `'0'` for nation, `'06'` for state, `'06037'` for county |
 | `tech` | Letter combinations: `a`=ADSL, `c`=cable, `f`=fiber, `o`=other, `s`=satellite, `w`=wireless | Combined letters = any of those technologies |
-| `urban_rural` | `R` (rural), `U` (urban) | Single letter — not the full word |
-| `tribal_non` | `T` (tribal), `N` (non-tribal) | Single letter |
+| `urban_rural` | `R` (rural), `U` (urban) | Single letter — not the full word; 2010 Census (SF-1) split |
+| `tribal_non` | `T` (tribal), `N` (non-tribal) | Single letter; 2010 Census (SF-1) split |
 | `speed` | `'0.2'`, `'4'`, `'10'`, `'25'`, `'100'`, `'250'`, `'1000'` | Download keys for 0.2/0.2, 4/1, 10/1, 25/3, 100/10, 250/25, 1000/100 Mbps pairs |
 | `has_0` | integer (as string) | Population with zero providers at this speed |
 | `has_1` | integer (as string) | Population with exactly one provider |
@@ -344,8 +383,8 @@ Tech codes: 0 = All other, 10–12 = DSL (ADSL, ADSL2, VDSL), 20 = DSL (symmetri
 
 | # | Tool | Purpose |
 |:--|:-----|:--------|
-| 1 | `fcc_geocode_block` | Convert address coordinates → 15-digit census block FIPS |
-| 2 | `fcc_search_availability` | Query providers for that census block |
+| 1 | `fcc_geocode_block` | Convert address coordinates → 15-digit 2010 census block FIPS (and `boundaryBlocks` when on a block boundary) |
+| 2 | `fcc_search_availability` | Query providers for that census block (or all `boundaryBlocks` in one call) |
 | 3 | `fcc_get_coverage_summary` | Get county-level context (how does this area compare to its peers?) |
 
 ### "Find rural counties with historical broadband gaps" (digital divide chain)
@@ -369,7 +408,7 @@ Tech codes: 0 = All other, 10–12 = DSL (ADSL, ADSL2, VDSL), 20 = DSL (symmetri
 
 ## Design Decisions
 
-**Geography discovery and names stay live and vintage-bound.** `fcc_search_geographies` queries all six non-national types in `v5vt-e7vw` with text `year='2021'`, `contains(upper(name), ...)`, escaped SQL literals and LIKE metacharacters, grouping by type/GEOID/name and ordering by name/type/GEOID. Area-tool single and batch name reads use the selected filing year and keep best-effort results when a name is unavailable. The mirror lacks the year column, so even locally served June 2021 statistics use live names. One extra discovery row determines continuation without a count query. Distinct named matches survive; no state filter is exposed because CBSA codes and name suffixes cannot establish exhaustive state membership.
+**Geography discovery and names stay live and vintage-bound.** `fcc_search_geographies` queries all six non-national types in `v5vt-e7vw` with text `year='<filing year>'` (derived from `as_of_date`, default `'2021'`, with no cross-year fallback) and `contains(unaccent(upper(name)), ...)` using `foldSearchName` (folding case, accents, curly quotes, dash variants, and repeated whitespace while escaping `\`, `%`, `_`, and `'`, and never expanding abbreviations), grouping by type/GEOID/name and ordering by name/type/GEOID. `fcc_search_providers` (live + mirror) and `fcc_list_downloads` share `foldSearchName`. Area-tool single and batch name reads use the selected filing year and keep best-effort results when a name is unavailable. The mirror lacks the year column, so even locally served June 2021 statistics use live names. One extra discovery row determines continuation without a count query. Distinct named matches survive; no state filter is exposed because CBSA codes and name suffixes cannot establish exhaustive state membership.
 
 **National identity is local.** `getGeographyName('nation', ...)` returns `United States` before any mirror or network read because the lookup has no nation row. Coverage and the geography resource retain the Area Table's required `id='0'`; non-national names remain optional and fail-soft.
 
@@ -381,7 +420,7 @@ Tech codes: 0 = All other, 10–12 = DSL (ADSL, ADSL2, VDSL), 20 = DSL (symmetri
 
 **Area Table aggregation for equity analysis.** Each filing has a geography-level table with population-by-provider-count breakdowns. Selecting a single table per request preserves a consistent filing and avoids aggregating deployment rows across millions of blocks. The published series has a discontinuity at December 2020, so earlier results carry a caveat about interpreting changes across that boundary.
 
-**The SQLite mirror covers the June 2021 snapshot.** Block reads and state-scoped area reads use local data for covered states. Provider search and summaries, and June 2021 area reads for CBSA, tribal areas, and the nation, require the full-corpus marker. Earlier Area Tables use FCC Open Data. Ingest derives the provider dimension from deployment pages. `mirror:verify` labels it derived and checks its row count and integrity, with the state roster and full-corpus marker reported separately.
+**The SQLite mirror covers the June 2021 snapshot.** Block reads and state-scoped area reads use local data for covered states. Provider search, June 2021 provider profiles, and June 2021 area reads for CBSA, tribal areas, and the nation require the full-corpus marker. Earlier Area Tables and historical provider profiles use FCC Open Data. Ingest derives the provider dimension from deployment pages. `mirror:verify` labels it derived and checks its row count and integrity, with the state roster and full-corpus marker reported separately.
 
 **Legacy provider metadata fills on read.** Live deployment reads and new ingests preserve `frn` and `dbaname`. An additive migration keeps existing rows. When an availability query reads legacy offerings with missing metadata, it looks up their stored Socrata row IDs and persists confirmed values or source blanks. A transient lookup failure leaves the local offerings available with a notice and the missing metadata retryable. Caller cancellation interrupts the lookup.
 
@@ -403,7 +442,7 @@ Tech codes: 0 = All other, 10–12 = DSL (ADSL, ADSL2, VDSL), 20 = DSL (symmetri
 
 ## Known Limitations
 
-- **June 2021 is the latest directly queryable filing.** Historical Area Table queries reach back to December 2016. The authenticated BDC API provides bulk file manifests from June 2022 onward. Use historical coverage aggregates for screening and seek current location-level data for service or eligibility decisions.
+- **June 2021 is the latest directly queryable filing.** Historical Area Table and provider-profile queries reach back to December 2016. The authenticated BDC API provides bulk file manifests from June 2022 onward. Use historical coverage aggregates for screening and seek current location-level data for service or eligibility decisions.
 - **Census block granularity in Form 477.** Coverage is reported at the census block level. A provider reporting a block as "served" may not serve every address within it — over-reporting is a known Form 477 methodology limitation that BDC's location-level Fabric was designed to address.
 - **No mobile broadband in Form 477 Open Data.** The FCC Open Data portal has only fixed broadband deployment from Form 477. Mobile coverage (4G/5G by H3 hexagon) is BDC-only and requires auth.
 - **No address-level queries via public API.** Programmatic address → provider lookup requires geocode → census block → deployment table. The FCC's direct address lookup endpoint requires session auth not supported by the public API token system.
@@ -427,11 +466,11 @@ SoQL query parameters:
 
 ### FCC Geo API
 
-`GET https://geo.fcc.gov/api/census/block/find?latitude={lat}&longitude={lon}&censusYear=2010&format=json`
+`GET https://geo.fcc.gov/api/census/block/find?latitude={lat}&longitude={lon}&censusYear=2010&showall=true&format=json`
 
-Returns: `Block.FIPS` (15-digit census block), `County.FIPS`, `County.name`, `State.FIPS`, `State.code`, `State.name`
+Returns: `Block.FIPS` (15-digit census block), optional `Block.intersection` (`FIPF`/`FIPS`, exposed as `boundaryBlocks` when two or more distinct blocks intersect the coordinate, with `blockFips` first), `County.FIPS`, `County.name`, `State.FIPS`, `State.code`, `State.name`
 
-HTTP 400 bodies with `statusMessage.severity` of `FATAL` or `ERROR` and nonblank string `code` and `routine` fields are backend faults: retry them, then report `geo_backend_unavailable` (`ServiceUnavailable`) with retry-later guidance. Other HTTP 400 responses remain `InvalidParams`, so genuine parameter errors do not retry.
+HTTP 400 bodies with `statusMessage.severity` of `FATAL` or `ERROR` and nonblank string `code` and `routine` fields are backend faults: retry them, then report `geo_backend_unavailable` (`ServiceUnavailable`) with retry-later guidance. Other HTTP 400 responses remain `InvalidParams`, so genuine parameter errors do not retry. Retries share a 35-second deadline covering headers and body reads (`geo_timeout`, retryable); HTML responses fail as `ServiceUnavailable`, and invalid JSON fails as non-retryable `SerializationError`.
 
 No auth required. No documented rate limit.
 
