@@ -69,7 +69,7 @@ describe('geocodeBlockTool', () => {
     });
   });
 
-  it('formats output with blockFips, census vintage, county, and state', () => {
+  it('formats output with blockFips, census vintage, county, state, and block_fips hint', () => {
     const blocks = geocodeBlockTool.format!(SEATTLE_BLOCK);
     expect(blocks.length).toBeGreaterThan(0);
     const text = (blocks[0] as { text: string }).text;
@@ -80,6 +80,73 @@ describe('geocodeBlockTool', () => {
     expect(text).toContain('WA');
     expect(text).toContain('53033');
     expect(text).toContain('53');
+    expect(text).toContain('block_fips: "530330081002024"');
+    expect(text).not.toContain('blockFips:');
+    expect(text).not.toContain('Boundary Blocks');
+  });
+
+  it('formats boundaryBlocks and instructs callers to pass block_fips array when multiple blocks match', () => {
+    const boundaryResult = {
+      blockFips: '120950170151015',
+      boundaryBlocks: ['120950170151015', '120950170151016', '120950170151019'],
+      censusVintage: '2010',
+      countyFips: '12095',
+      countyName: 'Orange',
+      stateFips: '12',
+      stateCode: 'FL',
+      stateName: 'Florida',
+    };
+    const blocks = geocodeBlockTool.format!(boundaryResult);
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain('Boundary Blocks');
+    expect(text).toContain('120950170151015');
+    expect(text).toContain('120950170151016');
+    expect(text).toContain('120950170151019');
+    expect(text).toContain('block_fips:');
+  });
+
+  it('emits an enrichment notice when boundaryBlocks are returned and omits it for single-block matches', async () => {
+    const singleCtx = createMockContext({ errors: geocodeBlockTool.errors });
+    const singleNotice = vi.spyOn(singleCtx.enrich, 'notice');
+    await geocodeBlockTool.handler(
+      geocodeBlockTool.input.parse({ latitude: 47.6062, longitude: -122.3321 }),
+      singleCtx,
+    );
+    expect(singleNotice).not.toHaveBeenCalled();
+
+    mockFindBlock.mockResolvedValue({
+      blockFips: '120950170151015',
+      boundaryBlocks: ['120950170151015', '120950170151016', '120950170151019'],
+      censusVintage: '2010',
+      countyFips: '12095',
+      countyName: 'Orange',
+      stateFips: '12',
+      stateCode: 'FL',
+      stateName: 'Florida',
+    });
+    const boundaryCtx = createMockContext({ errors: geocodeBlockTool.errors });
+    const boundaryNotice = vi.spyOn(boundaryCtx.enrich, 'notice');
+    const result = await geocodeBlockTool.handler(
+      geocodeBlockTool.input.parse({ latitude: 28.35975, longitude: -81.421988 }),
+      boundaryCtx,
+    );
+
+    expect(result.boundaryBlocks).toEqual([
+      '120950170151015',
+      '120950170151016',
+      '120950170151019',
+    ]);
+    expect(boundaryNotice).toHaveBeenCalledTimes(1);
+    const noticeText = boundaryNotice.mock.calls[0]![0];
+    expect(noticeText).toContain('120950170151015');
+    expect(noticeText).toContain('120950170151016');
+    expect(noticeText).toContain('120950170151019');
+    expect(noticeText).toContain('fcc_search_availability');
+    expect(noticeText).toContain('block_fips');
+  });
+
+  it('documents multi-block boundary matches in the tool description', () => {
+    expect(geocodeBlockTool.description).toContain('boundaryBlocks');
   });
 
   /*

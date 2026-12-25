@@ -10,10 +10,7 @@ import { getGeoApiService } from '@/services/geo-api/geo-api-service.js';
 export const geocodeBlockTool = tool('fcc_geocode_block', {
   title: 'Geocode Census Block',
   description:
-    'Converts a latitude/longitude coordinate to a 15-digit census block FIPS code, plus county FIPS, county name, state FIPS, state code, and state name. ' +
-    'This is the required prerequisite for fcc_search_availability since the broadband dataset is indexed by census block, not address. ' +
-    'The block is resolved against 2010 census boundaries, the vintage the Form 477 deployment dataset is keyed by, so the returned blockFips can be passed straight to fcc_search_availability; a 2020-vintage block ID from another source will not match. ' +
-    'Uses the FCC public Geo API — no authentication required.',
+    'Converts a latitude/longitude coordinate to a 15-digit census block FIPS code, plus county FIPS, county name, state FIPS, state code, and state name. This is the required prerequisite for fcc_search_availability since the broadband dataset is indexed by census block, not address. The block is resolved against 2010 census boundaries, the vintage the Form 477 deployment dataset is keyed by, so the returned blockFips can be passed straight to fcc_search_availability; a 2020-vintage block ID from another source will not match. When the coordinate lies on a boundary between multiple blocks, boundaryBlocks lists every intersecting 2010 block (which may span counties or states) so callers can check broadband availability across all of them. Uses the FCC public Geo API — no authentication required.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -39,6 +36,12 @@ export const geocodeBlockTool = tool('fcc_geocode_block', {
       .describe(
         '15-digit census block FIPS code on 2010 census boundaries (e.g., "530330081002024"). Pass this to fcc_search_availability to look up broadband providers.',
       ),
+    boundaryBlocks: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'All distinct 15-digit 2010 census block FIPS codes intersecting this coordinate, with blockFips first. Present only when the coordinate lies on a boundary shared by two or more blocks; may span counties or states while county and state fields describe blockFips.',
+      ),
     censusVintage: z
       .string()
       .describe(
@@ -53,7 +56,24 @@ export const geocodeBlockTool = tool('fcc_geocode_block', {
     stateName: z.string().describe('Full state name (e.g., "Washington").'),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Disclosure emitted when the coordinate lies on a census block boundary, advising callers to check every block in boundaryBlocks with fcc_search_availability.',
+      ),
+  },
+
   errors: [
+    {
+      reason: 'geo_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'The FCC Geo API timed out before returning a complete response.',
+      recovery: 'Retry these coordinates later; the FCC Geo API timed out.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'geo_backend_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -84,7 +104,16 @@ export const geocodeBlockTool = tool('fcc_geocode_block', {
       );
     }
 
-    ctx.log.info('fcc_geocode_block succeeded', { blockFips: result.blockFips });
+    if (result.boundaryBlocks) {
+      ctx.enrich.notice(
+        `This coordinate lies on a census block boundary shared by ${result.boundaryBlocks.length} blocks (${result.boundaryBlocks.join(', ')}). Neighboring blocks can report different providers; pass boundaryBlocks as block_fips to fcc_search_availability (or check each block individually) to see full coverage. County and state fields describe the primary block ${result.blockFips}.`,
+      );
+    }
+
+    ctx.log.info('fcc_geocode_block succeeded', {
+      blockFips: result.blockFips,
+      ...(result.boundaryBlocks && { boundaryBlockCount: result.boundaryBlocks.length }),
+    });
     return result;
   },
 
@@ -94,9 +123,18 @@ export const geocodeBlockTool = tool('fcc_geocode_block', {
       `**Block FIPS:** \`${result.blockFips}\` (${result.censusVintage} census boundaries)`,
       `**County:** ${result.countyName} (FIPS: ${result.countyFips})`,
       `**State:** ${result.stateName} (${result.stateCode}, FIPS: ${result.stateFips})`,
-      ``,
-      `Use \`blockFips: "${result.blockFips}"\` with \`fcc_search_availability\` to look up broadband providers — Form 477 deployment data is keyed by ${result.censusVintage} blocks.`,
     ];
+    if (result.boundaryBlocks?.length) {
+      lines.push(
+        `**Boundary Blocks:** ${result.boundaryBlocks.map((fips) => `\`${fips}\``).join(', ')}`,
+      );
+    }
+    lines.push(
+      ``,
+      result.boundaryBlocks?.length
+        ? `Pass \`block_fips: ${JSON.stringify(result.boundaryBlocks)}\` to \`fcc_search_availability\` to look up broadband providers across all intersecting ${result.censusVintage} blocks.`
+        : `Use \`block_fips: "${result.blockFips}"\` with \`fcc_search_availability\` to look up broadband providers — Form 477 deployment data is keyed by ${result.censusVintage} blocks.`,
+    );
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

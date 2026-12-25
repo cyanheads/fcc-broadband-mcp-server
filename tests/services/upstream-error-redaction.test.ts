@@ -139,6 +139,12 @@ describe('FCC response boundaries', () => {
       '53',
       createMockContext(signal ? { signal } : undefined),
     );
+  const findBlock = (signal?: AbortSignal) =>
+    new GeoApiService(config, storage).findBlock(
+      47.6062,
+      -122.3321,
+      createMockContext(signal ? { signal } : undefined),
+    );
 
   it.each([
     `{${BDC_HASH}`,
@@ -221,6 +227,7 @@ describe('FCC response boundaries', () => {
   it.each([
     { service: 'BDC', call: listBdc },
     { service: 'Open Data', call: getName },
+    { service: 'Geo API', call: findBlock },
   ])('propagates caller cancellation during the $service error body read', async ({ call }) => {
     const caller = new AbortController();
     const cancellation = new DOMException('Caller cancelled', 'AbortError');
@@ -237,6 +244,64 @@ describe('FCC response boundaries', () => {
 
     await expect(call(caller.signal)).rejects.toBe(cancellation);
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { status: 200, expectedCode: JsonRpcErrorCode.Timeout },
+    { status: 400, expectedCode: JsonRpcErrorCode.InvalidParams },
+    { status: 503, expectedCode: JsonRpcErrorCode.Timeout },
+  ])(
+    'enforces the deadline after Geo API HTTP $status headers',
+    async ({ status, expectedCode }) => {
+      vi.useFakeTimers();
+      const abort = vi.fn();
+      const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const signal = init?.signal;
+            signal?.addEventListener(
+              'abort',
+              () => {
+                abort();
+                controller.error(signal.reason);
+              },
+              { once: true },
+            );
+            setTimeout(() => {
+              if (!signal?.aborted) controller.close();
+            }, 31_000);
+          },
+        });
+        return new Response(body, { status });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const pending = findBlock().catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      const error = await pending;
+      expect(error).toMatchObject({ code: expectedCode });
+      if (status === 400) {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(abort).toHaveBeenCalledTimes(1);
+      } else {
+        expect(error).toMatchObject({ data: { reason: 'geo_timeout', retryable: true } });
+        expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(3);
+        expect(abort).toHaveBeenCalledTimes(fetchMock.mock.calls.length);
+      }
+    },
+  );
+
+  it('rejects malformed Geo API JSON after one read without leaking coordinates', async () => {
+    const fetchMock = vi.fn(async () => new Response('{47.6062', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await findBlock().catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.SerializationError,
+      data: { retryable: false },
+    });
+    expect(JSON.stringify(error)).not.toContain('47.6062');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('marks invalid JSON in an optional Open Data lookup as unavailable after one read', async () => {
