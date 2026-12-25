@@ -207,16 +207,61 @@ describe('listDownloadsTool', () => {
     expect(() => listDownloadsTool.input.parse({ as_of_date: '20240630' })).toThrow();
   });
 
-  it('rejects invalid state abbreviation (lowercase)', () => {
-    expect(() =>
-      listDownloadsTool.input.parse({ as_of_date: '2024-06-30', state: 'wa' }),
-    ).toThrow();
+  it.each(['wa', 'Wa', 'WA'])(
+    'accepts state=%s and normalizes it to uppercase WA on service call and both surfaces',
+    async (state) => {
+      const result = await runToolContract(listDownloadsTool, {
+        as_of_date: '2024-06-30',
+        state,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockListDownloads).toHaveBeenCalledWith(
+        expect.objectContaining({ state: 'WA' }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({ appliedFilters: { state: 'WA' } });
+      expect(JSON.stringify(result.content)).toContain('State:** WA');
+    },
+  );
+
+  it.each(['w', 'WAS', '12', ' WA', '   '])('rejects invalid state abbreviation %j', (state) => {
+    expect(() => listDownloadsTool.input.parse({ as_of_date: '2024-06-30', state })).toThrow();
   });
 
-  it('rejects invalid state abbreviation (3 letters)', () => {
-    expect(() =>
-      listDownloadsTool.input.parse({ as_of_date: '2024-06-30', state: 'WAS' }),
-    ).toThrow();
+  it('treats blank optional filters as unset without echoing empty strings in appliedFilters', async () => {
+    const result = await runToolContract(listDownloadsTool, {
+      as_of_date: '2024-06-30',
+      data_type: '',
+      category: '',
+      technology_type: '',
+      state: '',
+      provider_name: '',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockListDownloads).toHaveBeenCalledWith(
+      { asOfDate: '2024-06-30', dataType: 'availability', limit: 50, offset: 0 },
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({
+      appliedFilters: { asOfDate: '2024-06-30', dataType: 'availability' },
+    });
+    expect(result.structuredContent).not.toHaveProperty('appliedFilters.providerName');
+    expect(result.structuredContent).not.toHaveProperty('appliedFilters.state');
+    expect(JSON.stringify(result.content)).not.toContain('Provider:');
+  });
+
+  it('treats whitespace-only provider_name as unset without forwarding or echoing it', async () => {
+    const result = await runToolContract(listDownloadsTool, {
+      as_of_date: '2024-06-30',
+      provider_name: '   ',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockListDownloads).toHaveBeenCalledWith(
+      { asOfDate: '2024-06-30', dataType: 'availability', limit: 50, offset: 0 },
+      expect.anything(),
+    );
+    expect(result.structuredContent).not.toHaveProperty('appliedFilters.providerName');
+    expect(JSON.stringify(result.content)).not.toContain('Provider:');
   });
 
   it('rejects invalid data_type value', () => {

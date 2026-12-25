@@ -3,16 +3,21 @@
  * @module services/open-data/types
  */
 
-import { AREA_TABLE_BY_DATE, LATEST_AREA_FILING_DATE } from './area-filing-periods.js';
+import {
+  AREA_TABLE_BY_DATE,
+  DEPLOYMENT_TABLE_BY_DATE,
+  LATEST_AREA_FILING_DATE,
+  PROVIDER_TABLE_BY_DATE,
+} from './area-filing-periods.js';
 
 /** Dataset IDs on opendata.fcc.gov for Form 477 data. */
 export const DATASET_IDS = {
   /** Block-level deployment: provider × block × technology × speed (Jun 2021) */
-  DEPLOYMENT: 'jdr4-3q4p',
+  DEPLOYMENT: DEPLOYMENT_TABLE_BY_DATE[LATEST_AREA_FILING_DATE],
   /** Area table: population by provider-count × speed tier × urban/rural × tribal (Jun 2021) */
   AREA_TABLE: AREA_TABLE_BY_DATE[LATEST_AREA_FILING_DATE],
   /** Provider summary table: national totals by tech × speed tier (Jun 2021) */
-  PROVIDER_SUMMARY: 'yd9y-6jqe',
+  PROVIDER_SUMMARY: PROVIDER_TABLE_BY_DATE[LATEST_AREA_FILING_DATE],
   /** Geography lookup: GEOID → name, centroid, bounding box */
   GEOGRAPHY_LOOKUP: 'v5vt-e7vw',
 } as const;
@@ -134,10 +139,10 @@ export interface RawGeographyRow {
   type?: string;
 }
 
-/** Geography types discoverable by name in the 2021 FCC lookup. */
+/** Geography types discoverable by name in the FCC geography lookup. */
 export const GEOGRAPHY_TYPES = ['state', 'county', 'cd', 'place', 'cbsa', 'tribal'] as const;
 
-/** A distinct named geography in the 2021 FCC geography lookup. */
+/** A distinct named geography in the FCC geography lookup for a filing year. */
 export interface GeographyMatch {
   geography_id: string;
   geography_type: (typeof GEOGRAPHY_TYPES)[number];
@@ -165,6 +170,48 @@ export interface DeploymentRecord {
   providerName: string;
   stateAbbr: string;
   techCode: string;
+}
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Deterministically orders block deployment offerings by requested block order,
+ * then hoconum, techCode, providerId, dbaName, download/upload speeds, and
+ * consumer/business flags across both live and mirror paths.
+ */
+export function sortDeploymentRecords<
+  T extends Pick<
+    DeploymentRecord,
+    | 'blockFips'
+    | 'hoconum'
+    | 'techCode'
+    | 'providerId'
+    | 'dbaName'
+    | 'maxDownloadMbps'
+    | 'maxUploadMbps'
+    | 'consumer'
+    | 'business'
+  >,
+>(records: readonly T[], requestedBlocks: readonly string[]): T[] {
+  const blockOrder = new Map(requestedBlocks.map((fips, index) => [fips, index]));
+  return records.toSorted((a, b) => {
+    const aBlock = blockOrder.get(a.blockFips) ?? Number.MAX_SAFE_INTEGER;
+    const bBlock = blockOrder.get(b.blockFips) ?? Number.MAX_SAFE_INTEGER;
+    if (aBlock !== bBlock) return aBlock - bBlock;
+    return (
+      compareStrings(a.blockFips, b.blockFips) ||
+      compareStrings(a.hoconum, b.hoconum) ||
+      compareStrings(a.techCode, b.techCode) ||
+      compareStrings(a.providerId, b.providerId) ||
+      compareStrings(a.dbaName ?? '', b.dbaName ?? '') ||
+      a.maxDownloadMbps - b.maxDownloadMbps ||
+      a.maxUploadMbps - b.maxUploadMbps ||
+      Number(a.consumer) - Number(b.consumer) ||
+      Number(a.business) - Number(b.business)
+    );
+  });
 }
 
 /** Population counts for one geography, summed across its area-table segments. */
@@ -311,12 +358,29 @@ export const TECH_CODE_LABELS: Record<string, string> = {
   '90': 'Electric power line',
 } satisfies Record<TechCode, string>;
 
+/** Per-technology population counts from one individual Form 477 Provider Table row. */
+export interface ProviderTechnologyPopulation {
+  speedTierPopulation: Record<string, number>;
+  techCode: string;
+  uploadSpeedTierPopulation: Record<string, number>;
+}
+
+/** National coverage profile for one holding company at a Form 477 filing date. */
+export interface ProviderSummary {
+  hoconum: string;
+  holdingCompanyName: string;
+  speedTierPopulation: Record<string, number>;
+  techCodes: string[];
+  technologyPopulation: ProviderTechnologyPopulation[];
+  uploadSpeedTierPopulation: Record<string, number>;
+}
+
 /**
  * Download speed thresholds for the provider summary's `d_1`–`d_8` columns, as
  * published in the dataset's own column descriptions (yd9y-6jqe).
  */
-export const SPEED_TIER_LABELS: Record<string, string> = {
-  d_1: '0.2 Mbps',
+export const SPEED_TIER_LABELS = {
+  d_1: '0.2 Mbps or any',
   d_2: '4 Mbps',
   d_3: '10 Mbps',
   d_4: '25 Mbps',
@@ -324,7 +388,15 @@ export const SPEED_TIER_LABELS: Record<string, string> = {
   d_6: '250 Mbps',
   d_7: '500 Mbps',
   d_8: '1000 Mbps',
-};
+} as const;
+
+/** The FCC provider summary's download population fields. */
+type ProviderDownloadTierColumn = keyof typeof SPEED_TIER_LABELS;
+
+/** Download population fields in FCC threshold order. */
+export const DOWNLOAD_SPEED_TIER_COLUMNS = Object.keys(
+  SPEED_TIER_LABELS,
+) as ProviderDownloadTierColumn[];
 
 /** Upload thresholds as published in the FCC provider summary column descriptions. */
 export const UPLOAD_SPEED_TIER_LABELS = {

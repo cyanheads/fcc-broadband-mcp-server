@@ -374,6 +374,37 @@ describe('compareAreasTool', () => {
     });
   });
 
+  it.each([[], '', '[]'] as const)(
+    'treats geography_ids=%j as unset with compare_all_states true and false',
+    async (geography_ids) => {
+      const ok = await runToolContract(compareAreasTool, {
+        geography_type: 'state',
+        geography_ids,
+        compare_all_states: true,
+        as_of_date: '',
+        tech_filter: '',
+        speed_down: '',
+        sort_by: '',
+      });
+      expect(ok.isError).toBeFalsy();
+      const call = mockGetAreaStatsBatch.mock.calls.at(-1)![0] as { geographyIds: string[] };
+      expect(call.geographyIds).toHaveLength(51);
+
+      const err = await runToolContract(compareAreasTool, {
+        geography_type: 'state',
+        geography_ids,
+        compare_all_states: false,
+      });
+      expect(err.isError).toBe(true);
+      expect(err.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'missing_geography_ids' },
+        },
+      });
+    },
+  );
+
   it('rejects a mis-shaped geography_ids entry before the batch call', async () => {
     const ctx = createMockContext({ errors: compareAreasTool.errors });
     const input = compareAreasTool.input.parse({
@@ -502,11 +533,14 @@ describe('compareAreasTool', () => {
   it('formats output with rank, oneProvider, twoProviders, threeOrMore columns', () => {
     const output = {
       unmatchedIds: [],
+      emptySegmentIds: [],
       excludedIds: [],
       duplicateIds: [],
       geographyType: 'state',
       techFilter: 'acfosw',
       speedDownMbps: 25,
+      urbanRuralFilter: 'all',
+      tribalFilter: 'all',
       sortBy: 'unserved_pct',
       areas: [
         {
@@ -534,6 +568,9 @@ describe('compareAreasTool', () => {
     expect(text).toContain('50,000');
     expect(text).toContain('42.9');
     expect(text).toContain('acfosw');
+    expect(text).toContain('**Area Filter:** All (all)');
+    expect(text).toContain('**Tribal Filter:** All (all)');
+    expect(text).toContain('**Empty-Segment IDs:** none');
   });
 
   describe('sort direction on the markdown surface', () => {
@@ -541,11 +578,14 @@ describe('compareAreasTool', () => {
     function outputSortedBy(sortBy: string) {
       return {
         unmatchedIds: [],
+        emptySegmentIds: [],
         excludedIds: [],
         duplicateIds: [],
         geographyType: 'state',
         techFilter: 'acfosw',
         speedDownMbps: 25,
+        urbanRuralFilter: 'all',
+        tribalFilter: 'all',
         sortBy,
         areas: [
           {
@@ -627,6 +667,259 @@ describe('compareAreasTool', () => {
       const structured = result.structuredContent as Record<string, unknown>;
       expect(structured.sortBy).toBe('coverage_pct');
       expect(JSON.stringify(structured)).not.toContain('worst first');
+    });
+  });
+
+  describe('segment filters and zero-population omission (#80)', () => {
+    it('omits zero-population Rose Island (60030) from coverage_pct ranking into emptySegmentIds', async () => {
+      mockGetAreaStatsBatch.mockResolvedValue([
+        {
+          id: '60030',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 0,
+          oneProvider: 0,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 0,
+        },
+        {
+          id: '54103',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 5161,
+          oneProvider: 3356,
+          twoProviders: 3675,
+          threeOrMore: 2712,
+          total: 14904,
+        },
+      ]);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'county',
+        geography_ids: ['60030', '54103'],
+        sort_by: 'coverage_pct',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        totalAreas: 1,
+        areas: [{ id: '54103', rank: 1, coveragePct: 65.4 }],
+        emptySegmentIds: ['60030'],
+        unmatchedIds: [],
+        urbanRuralFilter: 'all',
+        tribalFilter: 'all',
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('**Empty-Segment IDs:** 60030');
+      expect(text).toContain('Empty-segment IDs (1, zero population in selected segment): 60030.');
+    });
+
+    it('separates ranked, empty-segment, and unmatched IDs for tribal_filter=T on both surfaces', async () => {
+      mockGetAreaStatsBatch.mockResolvedValue([
+        {
+          id: '04001',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 32097,
+          oneProvider: 21909,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 54006,
+        },
+        {
+          id: '04003',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 0,
+          oneProvider: 0,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 0,
+        },
+      ]);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'county',
+        geography_ids: ['04001', '04003', '99999'],
+        tribal_filter: 'T',
+        urban_rural_filter: 'R',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAreaStatsBatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          geographyIds: ['04001', '04003', '99999'],
+          urbanRuralFilter: 'R',
+          tribalFilter: 'T',
+        }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        totalAreas: 1,
+        urbanRuralFilter: 'R',
+        tribalFilter: 'T',
+        areas: [{ id: '04001', rank: 1, noCoverage: 32097, total: 54006 }],
+        emptySegmentIds: ['04003'],
+        unmatchedIds: ['99999'],
+        appliedFilters: { urbanRuralFilter: 'R', tribalFilter: 'T', areasCompared: 1 },
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('**Area Filter:** Rural (R) | **Tribal Filter:** Tribal (T)');
+      expect(text).toContain('**Empty-Segment IDs:** 04003');
+      expect(text).toContain('**Unmatched IDs:** 99999');
+      expect(text).toContain('- **Area filter:** R');
+      expect(text).toContain('- **Tribal filter:** T');
+    });
+
+    it.each([
+      {
+        label: 'all matched empty-segment',
+        ids: ['04003', '04011'],
+        stats: [
+          {
+            id: '04003',
+            type: 'county',
+            tech: 'acfow',
+            speed: '25',
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 0,
+          },
+          {
+            id: '04011',
+            type: 'county',
+            tech: 'acfow',
+            speed: '25',
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 0,
+          },
+        ],
+        emptySegmentIds: ['04003', '04011'],
+        unmatchedIds: [],
+      },
+      {
+        label: 'matched empty-segment alongside unmatched',
+        ids: ['04003', '99999'],
+        stats: [
+          {
+            id: '04003',
+            type: 'county',
+            tech: 'acfow',
+            speed: '25',
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 0,
+          },
+        ],
+        emptySegmentIds: ['04003'],
+        unmatchedIds: ['99999'],
+      },
+    ])(
+      'succeeds with areas: [] when every matched ID has empty segment ($label)',
+      async ({ ids, stats, emptySegmentIds, unmatchedIds }) => {
+        mockGetAreaStatsBatch.mockResolvedValue(stats);
+        const result = await runToolContract(compareAreasTool, {
+          geography_type: 'county',
+          geography_ids: ids,
+          tribal_filter: 'T',
+        });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          areas: [],
+          totalAreas: 0,
+          emptySegmentIds,
+          unmatchedIds,
+        });
+        expect(mockGetGeographyNames).not.toHaveBeenCalled();
+        const text = JSON.stringify(result.content);
+        expect(text).toContain('No matched areas had population in the selected segment.');
+        expect(text).toContain(`**Empty-Segment IDs:** ${emptySegmentIds.join(', ')}`);
+      },
+    );
+
+    it('treats blank urban_rural_filter and tribal_filter as default "all"', async () => {
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'state',
+        geography_ids: ['28', '01'],
+        urban_rural_filter: '',
+        tribal_filter: '',
+      } as never);
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAreaStatsBatch).toHaveBeenCalledWith(
+        expect.objectContaining({ urbanRuralFilter: 'all', tribalFilter: 'all' }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        urbanRuralFilter: 'all',
+        tribalFilter: 'all',
+      });
+    });
+  });
+
+  describe('cross-filing no-row disclosures (#78)', () => {
+    it('names the filing date and points well-formed unmatched IDs to fcc_search_geographies without format blame', async () => {
+      mockGetAreaStatsBatch.mockResolvedValue([{ ...MOCK_STATS[0], id: '02261', type: 'county' }]);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'county',
+        geography_ids: ['02261', '02063'],
+        as_of_date: '2016-12-31',
+      });
+      expect(result.isError).toBeFalsy();
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('Unmatched retained IDs (1): 02063.');
+      expect(notice).toContain('2016-12-31');
+      expect(notice).toContain('differ between Form 477 filings');
+      expect(notice).toContain('fcc_search_geographies');
+      expect(notice).not.toMatch(/format|invalid/i);
+      const rendered = JSON.stringify(result.content);
+      expect(rendered).toContain('2016-12-31');
+      expect(rendered).toContain('fcc_search_geographies');
+    });
+
+    it('keeps malformed-only tribal IDs on their own disclosure without suggesting cross-filing lookup', async () => {
+      mockGetAreaStatsBatch.mockResolvedValue([{ ...MOCK_STATS[0], id: '2430R', type: 'tribal' }]);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'tribal',
+        geography_ids: ['2430R', 'T010'],
+        as_of_date: '2021-06-30',
+      });
+      expect(result.isError).toBeFalsy();
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('Unmatched retained IDs (1): T010.');
+      expect(notice).toContain('Malformed tribal GEOIDs were omitted from the lookup: T010.');
+      expect(notice).not.toContain('differ between Form 477 filings');
+    });
+
+    it('names the filing date and omits format blame on no_data_found across both surfaces', async () => {
+      mockGetAreaStatsBatch.mockResolvedValue([]);
+      const result = await runToolContract(compareAreasTool, {
+        geography_type: 'county',
+        geography_ids: ['02063', '02066'],
+        as_of_date: '2016-12-31',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('2016-12-31'),
+          data: {
+            reason: 'no_data_found',
+            recovery: { hint: expect.stringContaining('as_of_date="2016-12-31"') },
+          },
+        },
+      });
+      const serialized = JSON.stringify(result);
+      expect(serialized).toContain('fcc_search_geographies');
+      expect(serialized).toContain('differ between Form 477 filings');
+      expect(serialized).not.toMatch(/Check format|FIPS code format|invalid GEOID/i);
     });
   });
 });

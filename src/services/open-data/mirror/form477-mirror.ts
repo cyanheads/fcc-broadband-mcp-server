@@ -16,6 +16,7 @@
  */
 
 import type { QueryFilter, SqlValue } from '@cyanheads/mcp-ts-core/mirror';
+import { foldSearchName } from '../name-fold.js';
 import {
   type ProviderFootprint,
   type ProviderSearchFilters,
@@ -115,24 +116,21 @@ export class Form477Mirror {
   // -------------------------------------------------------------------------
 
   async deploymentByBlock(
-    blockFips: string,
-    options: { techCodes?: string[]; minSpeedDown?: number; consumer?: boolean },
+    blockFips: string | readonly string[],
   ): Promise<MirroredDeploymentRow[] | undefined> {
-    if (!(await this.#stateCovered(blockFips.slice(0, 2)))) return;
-    const filters: QueryFilter[] = [{ column: 'blockcode', op: 'eq', value: blockFips }];
-    if (options.techCodes?.length) {
-      filters.push({ column: 'techcode', op: 'in', value: options.techCodes });
+    const blocks = typeof blockFips === 'string' ? [blockFips] : [...new Set(blockFips)];
+    if (blocks.length === 0) return [];
+    const prefixes = new Set(blocks.map((id) => id.slice(0, 2)));
+    for (const fips of prefixes) {
+      if (!(await this.#stateCovered(fips))) return;
     }
-    if (options.minSpeedDown !== undefined) {
-      filters.push({ column: 'maxaddown', op: 'gte', value: options.minSpeedDown });
-    }
-    if (options.consumer === true) {
-      filters.push({ column: 'consumer', op: 'eq', value: '1' });
-    } else if (options.consumer === false) {
-      filters.push({ column: 'business', op: 'eq', value: '1' });
-    }
+    const [onlyBlock] = blocks;
+    const filter: QueryFilter =
+      blocks.length === 1 && onlyBlock !== undefined
+        ? { column: 'blockcode', op: 'eq', value: onlyBlock }
+        : { column: 'blockcode', op: 'in', value: blocks };
     const { rows } = await this.#stores.deployment.query({
-      filters,
+      filters: [filter],
       limit: MAX_SCAN_ROWS,
       offset: 0,
     });
@@ -238,6 +236,7 @@ export class Form477Mirror {
     techFilter: string;
     speedDown: string;
     urbanRuralFilter?: 'all' | 'R' | 'U';
+    tribalFilter?: 'all' | 'T' | 'N';
     stateFipsPrefix?: string;
     maxRows: number;
   }): Promise<{ rows: RawAreaRow[]; total: number } | undefined> {
@@ -252,6 +251,9 @@ export class Form477Mirror {
     ];
     if (options.urbanRuralFilter && options.urbanRuralFilter !== 'all') {
       filters.push({ column: 'urban_rural', op: 'eq', value: options.urbanRuralFilter });
+    }
+    if (options.tribalFilter && options.tribalFilter !== 'all') {
+      filters.push({ column: 'tribal_non', op: 'eq', value: options.tribalFilter });
     }
     if (prefix) {
       // `id LIKE '<prefix>%'` rewritten as a [gte, lt) range over the
@@ -274,7 +276,7 @@ export class Form477Mirror {
     },
   ): Promise<RawProviderRow[] | undefined> {
     if (!(await this.#fullCorpus())) return;
-    const name = options.nameSearch?.trim() ? options.nameSearch.toUpperCase() : undefined;
+    const name = options.nameSearch?.trim() ? foldSearchName(options.nameSearch) : undefined;
     if (options.countyFips) {
       const handle = await this.#stores.deployment.raw();
       options.signal?.throwIfAborted();
@@ -296,7 +298,11 @@ export class Form477Mirror {
         ORDER BY hoconum, holdingcompanyname
       `)
         .all(...values);
-      return name ? rows.filter((r) => r.holdingcompanyname?.toUpperCase().includes(name)) : rows;
+      return name
+        ? rows.filter((r) =>
+            r.holdingcompanyname ? foldSearchName(r.holdingcompanyname).includes(name) : false,
+          )
+        : rows;
     }
     if ((name || options.market) && !(await providerAliasesReady(this.#stores))) return;
     const filters: QueryFilter[] = [];
@@ -317,7 +323,11 @@ export class Form477Mirror {
       options.signal?.throwIfAborted();
       records.push(
         ...rows
-          .filter((r) => !name || str(r.holdingcompanyname)?.toUpperCase().includes(name))
+          .filter((r) => {
+            if (!name) return true;
+            const filed = str(r.holdingcompanyname);
+            return filed !== undefined && foldSearchName(filed).includes(name);
+          })
           .map((r) =>
             compact({
               hoconum: str(r.hoconum),

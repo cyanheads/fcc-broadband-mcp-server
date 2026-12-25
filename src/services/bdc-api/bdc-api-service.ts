@@ -18,6 +18,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { defaultIsTransient, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import { STATE_FIPS_TO_ABBR } from '../open-data/mirror/state-fips.js';
+import { foldSearchName } from '../open-data/name-fold.js';
 import {
   AVAILABILITY_CATEGORIES,
   BDC_FIRST_AS_OF_DATE,
@@ -281,7 +282,8 @@ export class BdcApiService {
     assertWellFormedAsOfDate(options.asOfDate);
     this.requireCredentials();
 
-    const { asOfDate, dataType, category, technologyType, providerName } = options;
+    const { asOfDate, dataType, category, technologyType } = options;
+    const providerName = options.providerName?.trim() ? options.providerName : undefined;
     if (
       (category && !categoriesByDataType[dataType].has(category.toLowerCase())) ||
       (dataType === 'challenge' && (technologyType !== undefined || providerName))
@@ -345,7 +347,7 @@ export class BdcApiService {
     const categoryFilter = category?.toLowerCase();
     const technologyFilter = technologyType?.toLowerCase();
     const stateFilter = options.state?.toUpperCase();
-    const providerFilter = providerName?.toLowerCase();
+    const providerFilter = providerName ? foldSearchName(providerName) : undefined;
     const filtered = [];
     for (const file of files.data) {
       if (categoryFilter && file.category?.toLowerCase() !== categoryFilter) continue;
@@ -354,7 +356,12 @@ export class BdcApiService {
       }
       const stateAbbr = (file.state_fips && STATE_FIPS_TO_ABBR[file.state_fips]) || file.state_abbr;
       if (stateFilter && stateAbbr?.toUpperCase() !== stateFilter) continue;
-      if (providerFilter && !file.provider_name?.toLowerCase().includes(providerFilter)) continue;
+      if (
+        providerFilter &&
+        (!file.provider_name || !foldSearchName(file.provider_name).includes(providerFilter))
+      ) {
+        continue;
+      }
       filtered.push({ file, stateAbbr });
     }
 

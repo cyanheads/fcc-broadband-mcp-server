@@ -14,10 +14,16 @@ import {
   AREA_SPEED_DESCRIPTION,
   AREA_TECH_DESCRIPTION,
   AREA_TECH_FILTERS,
+  AREA_TRIBAL_DESCRIPTION,
+  AREA_TRIBAL_FILTERS,
+  AREA_URBAN_RURAL_DESCRIPTION,
+  AREA_URBAN_RURAL_FILTERS,
+  hasSegmentPopulation,
 } from '@/services/open-data/area-filters.js';
 import { STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
 import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
+import { blankAsUnset } from '../blank-as-unset.js';
 import { pageLimit } from '../page-limit.js';
 
 const TOOL_NAME = 'fcc_find_underserved';
@@ -27,47 +33,47 @@ const page = pageLimit(TOOL_NAME, 1_000, 20);
 export const findUnderservedTool = tool(TOOL_NAME, {
   title: 'Find Underserved Areas',
   description:
-    'Finds geographic areas with limited or no broadband coverage at a given speed threshold, ranked by unserved population. ' +
-    'Supports historical population screening and broadband equity research; it cannot establish current BEAD eligibility or address service. ' +
-    'Accepts a state abbreviation to narrow scope or runs nationwide. ' +
-    'Defaults to rural areas where underservice is most concentrated. ' +
-    'Uses historical FCC Form 477 filings (June 2021 by default). Follow nextOffset with the same filters until it is absent.',
+    'Finds geographic areas with limited or no broadband coverage at a given speed threshold, ranked by unserved population or unserved share of population. Supports historical population screening and broadband equity research across counties, congressional districts, places, CBSAs, and tribal areas; it cannot establish current BEAD eligibility or address service. Accepts a state abbreviation to narrow state-scoped types or runs nationwide (tribal areas are nationwide only). Defaults to rural areas where underservice is most concentrated and supports urban/rural and tribal segment filters. Uses historical FCC Form 477 filings (June 2021 by default). Follow nextOffset with the same filters until it is absent.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
     as_of_date: areaFilingDateInput,
-    state: z
-      .string()
-      .regex(/^[A-Z]{2}$/)
-      .optional()
-      .describe(
-        '2-letter USPS state or territory code (e.g., "WY", "MS", "PR") to limit scope. For CBSA, matches any state named in the filing-year title and uses figures for the whole CBSA. An unrecognized code is rejected. Omit for nationwide search.',
-      ),
-    geography_type: z
-      .enum(['county', 'cd', 'place', 'cbsa'])
-      .default('county')
-      .describe(
-        'Geographic granularity for historical population screening. "county" = county. "cd" = congressional district. "place" = census-designated place. "cbsa" = metro area.',
-      ),
-    speed_down: z
-      .enum(['0.2', '4', '10', '25', '100', '250', '1000'])
-      .default('25')
-      .describe(AREA_SPEED_DESCRIPTION),
-    tech_filter: z.enum(AREA_TECH_FILTERS).default('acfow').describe(AREA_TECH_DESCRIPTION),
+    state: blankAsUnset(
+      z
+        .string()
+        .regex(/^[A-Za-z]{2}$/)
+        .optional(),
+      '2-letter USPS state or territory code (e.g., "WY", "MS", "PR") to limit scope. For CBSA, matches any state named in the filing-year title and uses figures for the whole CBSA. Cannot be combined with geography_type="tribal". An unrecognized code is rejected. Omit for nationwide search.',
+    ),
+    geography_type: blankAsUnset(
+      z.enum(['county', 'cd', 'place', 'cbsa', 'tribal']).default('county'),
+      'Geographic granularity for historical population screening. "county" = county. "cd" = congressional district. "place" = census-designated place. "cbsa" = metro area. "tribal" = tribal land area (cannot be combined with state).',
+    ),
+    speed_down: blankAsUnset(
+      z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'),
+      AREA_SPEED_DESCRIPTION,
+    ),
+    tech_filter: blankAsUnset(z.enum(AREA_TECH_FILTERS).default('acfow'), AREA_TECH_DESCRIPTION),
     min_unserved_pop: z
       .number()
       .int()
       .min(0)
       .default(1)
       .describe(
-        'Minimum population with no coverage to include. Defaults to 1, which keeps fully covered areas out of a ranking of underserved ones. Set to 0 to rank every area regardless of unserved population, or higher to drop small gaps (e.g., 500 keeps only areas with at least 500 unserved residents).',
+        'Minimum population with no coverage to include. Defaults to 1, which keeps fully covered areas out of a ranking of underserved ones. Set to 0 to rank every populated area regardless of unserved population, or higher to drop small gaps (e.g., 500 keeps only areas with at least 500 unserved residents). Areas with zero population in the selected segment are always omitted.',
       ),
-    urban_rural_filter: z
-      .enum(['all', 'R', 'U'])
-      .default('R')
-      .describe(
-        'Defaults to rural ("R") — where underservice is most concentrated. Use "U" to find underserved urban areas (digital redlining research). Set to "all" for both.',
-      ),
+    urban_rural_filter: blankAsUnset(
+      z.enum(AREA_URBAN_RURAL_FILTERS).default('R'),
+      `Defaults to rural ("R") — where underservice is most concentrated. ${AREA_URBAN_RURAL_DESCRIPTION} Use "U" to find underserved urban areas (digital redlining research).`,
+    ),
+    tribal_filter: blankAsUnset(
+      z.enum(AREA_TRIBAL_FILTERS).default('all'),
+      AREA_TRIBAL_DESCRIPTION,
+    ),
+    sort_by: blankAsUnset(
+      z.enum(['unserved_pop', 'unserved_pct']).default('unserved_pop'),
+      '"unserved_pop" = rank by raw unserved population descending (default). "unserved_pct" = rank by unserved share of population descending (breaks ties by unserved headcount descending, then GEOID ascending). Raise min_unserved_pop when sorting by unserved_pct to keep very small areas out of top ranks.',
+    ),
     offset: z
       .number()
       .int()
@@ -89,23 +95,32 @@ export const findUnderservedTool = tool(TOOL_NAME, {
               .string()
               .optional()
               .describe('Human-readable geography name if resolved (e.g., "Pontotoc County, MS").'),
-            rank: z.number().describe('Rank by unserved population (1 = most unserved).'),
+            rank: z
+              .number()
+              .describe('Rank in the sorted results (1 = highest unserved population or share).'),
             noCoverage: z
               .number()
               .describe('Population with zero providers at the given speed threshold.'),
             oneProvider: z.number().describe('Population with exactly one provider.'),
+            twoProviders: z.number().describe('Population with exactly two providers.'),
+            threeOrMore: z.number().describe('Population with three or more providers.'),
             total: z.number().describe('Total population in the geography.'),
             unservedPct: z.number().describe('Percentage of population with no coverage.'),
             coveragePct: z
               .number()
               .describe('Percentage of population with at least one provider.'),
+            competitivePct: z
+              .number()
+              .describe('Percentage of population with two or more providers.'),
           })
-          .describe('An underserved area ranked by unserved population.'),
+          .describe('An underserved area ranked by the selected sort_by metric.'),
       )
       .describe('Ranked list of underserved areas.'),
     geographyType: z.string().describe('Geography type returned.'),
     speedDownMbps: z.number().describe('Speed threshold used in Mbps.'),
     urbanRuralFilter: z.string().describe('Urban/rural filter applied.'),
+    tribalFilter: z.string().describe('Tribal/non-tribal filter applied.'),
+    sortBy: z.string().describe('Ranking field used ("unserved_pop" or "unserved_pct").'),
     dataVintage: z.string().describe('Form 477 filing vintage.'),
     vintageNotice: vintageNoticeOutput,
   }),
@@ -146,6 +161,8 @@ export const findUnderservedTool = tool(TOOL_NAME, {
         speedDownMbps: z.number().describe('Download speed threshold in Mbps.'),
         techFilter: z.string().describe('Technology filter applied.'),
         urbanRuralFilter: z.string().describe('Urban/rural filter applied.'),
+        tribalFilter: z.string().describe('Tribal/non-tribal filter applied.'),
+        sortBy: z.string().describe('Ranking field used.'),
         minUnservedPop: z.number().describe('Minimum unserved population filter applied.'),
       })
       .describe('Filters applied to this query.'),
@@ -184,6 +201,8 @@ export const findUnderservedTool = tool(TOOL_NAME, {
           `- **Speed threshold:** ${filters.speedDownMbps} Mbps`,
           `- **Tech filter:** ${filters.techFilter}`,
           `- **Area filter:** ${filters.urbanRuralFilter}`,
+          `- **Tribal filter:** ${filters.tribalFilter}`,
+          `- **Sorted by:** ${filters.sortBy}`,
           `- **Min unserved pop:** ${filters.minUnservedPop}`,
         ];
         if (filters.state) lines.unshift(`- **State:** ${filters.state}`);
@@ -198,31 +217,44 @@ export const findUnderservedTool = tool(TOOL_NAME, {
    */
   errors: [
     {
+      reason: 'invalid_geography_combo',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'geography_type="tribal" is paired with a state filter.',
+      recovery:
+        'Omit state to rank tribal areas nationwide, or pick a state-scoped geography_type ("county", "cd", "place", or "cbsa").',
+    },
+    {
       reason: 'unknown_state',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The state input is two uppercase letters but is not a USPS state or territory abbreviation.',
+      when: 'The state input is two letters but is not a USPS state or territory abbreviation.',
       recovery:
         'Use a real two-letter USPS state or territory abbreviation such as "MS" or "PR", or omit state entirely to search nationwide.',
     },
   ],
 
   async handler(input, ctx) {
+    const state = input.state?.toUpperCase();
+    if (input.geography_type === 'tribal' && state) {
+      throw ctx.fail(
+        'invalid_geography_combo',
+        'geography_type="tribal" cannot be combined with a state filter because tribal GEOIDs are not state-scoped.',
+      );
+    }
     const { limit, notice: clampNotice } = page.apply(input.limit, ctx);
     ctx.log.info('fcc_find_underserved', {
-      state: input.state,
+      state,
       geographyType: input.geography_type,
       speedDown: input.speed_down,
       urbanRuralFilter: input.urban_rural_filter,
+      tribalFilter: input.tribal_filter,
+      sortBy: input.sort_by,
     });
 
     // A code the map doesn't know can't be turned into a filter, and dropping
     // it would answer a nationwide query the caller never asked for.
-    const stateFipsPrefix = input.state ? STATE_ABBR_TO_FIPS.get(input.state) : undefined;
-    if (input.state && stateFipsPrefix === undefined) {
-      throw ctx.fail(
-        'unknown_state',
-        `"${input.state}" is not a USPS state or territory abbreviation.`,
-      );
+    const stateFipsPrefix = state ? STATE_ABBR_TO_FIPS.get(state) : undefined;
+    if (state && stateFipsPrefix === undefined) {
+      throw ctx.fail('unknown_state', `"${state}" is not a USPS state or territory abbreviation.`);
     }
     const service = getOpenDataService();
     const requestCtx = {
@@ -238,17 +270,28 @@ export const findUnderservedTool = tool(TOOL_NAME, {
         techFilter: input.tech_filter,
         speedDown: input.speed_down,
         urbanRuralFilter: input.urban_rural_filter,
+        tribalFilter: input.tribal_filter,
         ...(input.geography_type === 'cbsa'
-          ? input.state && { cbsaState: input.state }
+          ? state && { cbsaState: state }
           : stateFipsPrefix && { stateFipsPrefix }),
       },
       requestCtx,
     );
 
-    const filtered = scan.stats.filter((s) => s.noCoverage >= input.min_unserved_pop);
+    const filtered = scan.stats.filter(
+      (s) => hasSegmentPopulation(s) && s.noCoverage >= input.min_unserved_pop,
+    );
 
-    // Sort by unserved population descending
-    filtered.sort((a, b) => b.noCoverage - a.noCoverage || a.id.localeCompare(b.id));
+    if (input.sort_by === 'unserved_pct') {
+      filtered.sort(
+        (a, b) =>
+          b.noCoverage / b.total - a.noCoverage / a.total ||
+          b.noCoverage - a.noCoverage ||
+          a.id.localeCompare(b.id),
+      );
+    } else {
+      filtered.sort((a, b) => b.noCoverage - a.noCoverage || a.id.localeCompare(b.id));
+    }
 
     const totalFound = filtered.length;
     const limited = filtered.slice(input.offset, input.offset + limit);
@@ -256,11 +299,13 @@ export const findUnderservedTool = tool(TOOL_NAME, {
       input.offset + limited.length < totalFound ? input.offset + limited.length : undefined;
 
     const appliedFilters = {
-      ...(input.state && { state: input.state }),
+      ...(state && { state }),
       geographyType: input.geography_type,
       speedDownMbps: parseFloat(input.speed_down),
       techFilter: input.tech_filter,
       urbanRuralFilter: input.urban_rural_filter,
+      tribalFilter: input.tribal_filter,
+      sortBy: input.sort_by,
       minUnservedPop: input.min_unserved_pop,
     };
     ctx.enrich({
@@ -293,8 +338,8 @@ export const findUnderservedTool = tool(TOOL_NAME, {
         `The upstream scan stopped at its ${scan.scanRowCap.toLocaleString()}-row ceiling, so totalFound and this ranking cover only the rows that were read. Narrow the query with a state filter, a single urban_rural_filter, or a coarser geography_type.`,
       );
     }
-    // Only reachable at min_unserved_pop 0, where a fully covered area still
-    // ranks. Say so rather than let the tool name imply every row is a gap.
+    // Only reachable at min_unserved_pop 0, where a populated, fully covered
+    // area still ranks. Say so rather than let the tool name imply every row is a gap.
     const fullyCovered = limited.filter((s) => s.noCoverage === 0).length;
     if (fullyCovered > 0) {
       notices.push(
@@ -307,9 +352,9 @@ export const findUnderservedTool = tool(TOOL_NAME, {
       );
     } else if (limited.length === 0) {
       notices.push(
-        `No areas found with the current filters. Try lowering min_unserved_pop or setting urban_rural_filter to "all".${
-          input.state !== undefined ? ` Dropping state="${input.state}" searches nationwide.` : ''
-        }`,
+        `No areas found with the current filters. Try lowering min_unserved_pop or setting urban_rural_filter${
+          input.tribal_filter !== 'all' ? ' or tribal_filter' : ''
+        } to "all".${state !== undefined ? ` Dropping state="${state}" searches nationwide.` : ''}`,
       );
     }
     const ids = limited.map((s) => s.id);
@@ -341,8 +386,9 @@ export const findUnderservedTool = tool(TOOL_NAME, {
     }
 
     const areas = limited.map((s, i) => {
-      const coveragePct = s.total > 0 ? ((s.total - s.noCoverage) / s.total) * 100 : 0;
-      const unservedPct = s.total > 0 ? (s.noCoverage / s.total) * 100 : 0;
+      const coveragePct = ((s.total - s.noCoverage) / s.total) * 100;
+      const unservedPct = (s.noCoverage / s.total) * 100;
+      const competitivePct = ((s.twoProviders + s.threeOrMore) / s.total) * 100;
       const name = names.get(s.id);
       return {
         id: s.id,
@@ -350,9 +396,12 @@ export const findUnderservedTool = tool(TOOL_NAME, {
         rank: input.offset + i + 1,
         noCoverage: s.noCoverage,
         oneProvider: s.oneProvider,
+        twoProviders: s.twoProviders,
+        threeOrMore: s.threeOrMore,
         total: s.total,
         unservedPct: Math.round(unservedPct * 10) / 10,
         coveragePct: Math.round(coveragePct * 10) / 10,
+        competitivePct: Math.round(competitivePct * 10) / 10,
       };
     });
 
@@ -368,6 +417,8 @@ export const findUnderservedTool = tool(TOOL_NAME, {
       geographyType: input.geography_type,
       speedDownMbps: parseFloat(input.speed_down),
       urbanRuralFilter: input.urban_rural_filter,
+      tribalFilter: input.tribal_filter,
+      sortBy: input.sort_by,
       ...areaVintage(input.as_of_date),
     };
   },
@@ -375,10 +426,19 @@ export const findUnderservedTool = tool(TOOL_NAME, {
   format: (result) => {
     const urLabel =
       result.urbanRuralFilter === 'R' ? 'Rural' : result.urbanRuralFilter === 'U' ? 'Urban' : 'All';
+    const trLabel =
+      result.tribalFilter === 'T' ? 'Tribal' : result.tribalFilter === 'N' ? 'Non-tribal' : 'All';
+    const sortLabel =
+      result.sortBy === 'unserved_pct'
+        ? 'Unserved % (unserved_pct)'
+        : result.sortBy === 'unserved_pop'
+          ? 'Unserved Population (unserved_pop)'
+          : result.sortBy;
 
     const lines = [
       `## Underserved Areas — ${result.geographyType} level`,
-      `**Speed Threshold:** ${result.speedDownMbps} Mbps | **Area Filter:** ${urLabel} (${result.urbanRuralFilter}) | **Data Vintage:** ${result.dataVintage}`,
+      `**Speed Threshold:** ${result.speedDownMbps} Mbps | **Area Filter:** ${urLabel} (${result.urbanRuralFilter}) | **Tribal Filter:** ${trLabel} (${result.tribalFilter}) | **Sorted By:** ${sortLabel}`,
+      `**Data Vintage:** ${result.dataVintage}`,
       ...(result.vintageNotice ? [`> ${result.vintageNotice}`] : []),
       `**Shown:** ${result.areas.length}`,
       `**Offset:** ${result.offset}`,
@@ -394,15 +454,15 @@ export const findUnderservedTool = tool(TOOL_NAME, {
     } else {
       lines.push(
         '',
-        `| Rank | Name (GEOID) | Total Pop | No Coverage | 1 Provider | Unserved% | Coverage% |`,
+        `| Rank | Name (GEOID) | Total Pop | No Coverage | 1 Provider | 2 Providers | 3+ Providers | Unserved% | Coverage% | Competitive% |`,
       );
       lines.push(
-        `|:-----|:-------------|:----------|:------------|:-----------|:----------|:----------|`,
+        `|:-----|:-------------|:----------|:------------|:-----------|:------------|:-------------|:----------|:----------|:-------------|`,
       );
       for (const a of result.areas) {
         const geoLabel = a.name ? `${a.name} (${a.id})` : a.id;
         lines.push(
-          `| ${a.rank} | ${geoLabel} | ${a.total.toLocaleString()} | ${a.noCoverage.toLocaleString()} | ${a.oneProvider.toLocaleString()} | ${a.unservedPct}% | ${a.coveragePct}% |`,
+          `| ${a.rank} | ${geoLabel} | ${a.total.toLocaleString()} | ${a.noCoverage.toLocaleString()} | ${a.oneProvider.toLocaleString()} | ${a.twoProviders.toLocaleString()} | ${a.threeOrMore.toLocaleString()} | ${a.unservedPct}% | ${a.coveragePct}% | ${a.competitivePct}% |`,
         );
       }
     }

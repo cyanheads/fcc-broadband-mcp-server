@@ -86,6 +86,16 @@ describe('listFilingPeriodsTool', () => {
     expect(rendered).toContain('| 2016-12-31 | Form 477 | — | Yes |');
     expect(rendered).toContain('| 2016-06-30 | Form 477 | — | No |');
     expect(rendered).toContain('| 2024-06-30 | BDC | 2024-09-01 | — |');
+    expect(listFilingPeriodsTool.description).toContain('fcc_get_provider');
+    expect(listFilingPeriodsTool.description).toContain('fcc_search_geographies');
+    expect(listFilingPeriodsTool.output.parse(result.structuredContent).dataNote).toContain(
+      'fcc_get_provider',
+    );
+    expect(listFilingPeriodsTool.output.parse(result.structuredContent).dataNote).toContain(
+      'fcc_search_geographies',
+    );
+    expect(rendered).toContain('fcc_get_provider');
+    expect(rendered).toContain('fcc_search_geographies');
   });
 
   it('defaults include_bdc to false', async () => {

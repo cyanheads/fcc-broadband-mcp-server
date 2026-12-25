@@ -11,6 +11,7 @@ import {
   BDC_DATA_TYPES,
   CHALLENGE_CATEGORIES,
 } from '@/services/bdc-api/types.js';
+import { blankAsUnset } from '../blank-as-unset.js';
 import { pageLimit } from '../page-limit.js';
 
 const TOOL_NAME = 'fcc_list_downloads';
@@ -34,33 +35,29 @@ export const listDownloadsTool = tool(TOOL_NAME, {
       .describe(
         'BDC as-of date in YYYY-MM-DD format (e.g., "2024-06-30"). Get valid dates from fcc_list_filing_periods with include_bdc=true.',
       ),
-    data_type: z
-      .enum(BDC_DATA_TYPES)
-      .default('availability')
-      .describe(
-        '"availability" = ISP-reported coverage files (by state and provider). "challenge" = consumer and government dispute records.',
-      ),
-    category: z
-      .enum([...AVAILABILITY_CATEGORIES, ...CHALLENGE_CATEGORIES])
-      .optional()
-      .describe(
-        'File category for the selected data type. Summary, State, and Provider are availability categories. The other categories are for challenge data.',
-      ),
-    technology_type: z
-      .enum(['Fixed Broadband', 'Mobile Broadband', 'Mobile Voice'])
-      .optional()
-      .describe('Filter availability data to a specific technology type. Omit for challenge data.'),
-    state: z
-      .string()
-      .regex(/^[A-Z]{2}$/)
-      .optional()
-      .describe('Filter to one state\'s files (2-letter abbreviation, e.g., "WA").'),
-    provider_name: z
-      .string()
-      .optional()
-      .describe(
-        'Filter availability data by partial provider holding company name (case-insensitive). Omit for challenge data.',
-      ),
+    data_type: blankAsUnset(
+      z.enum(BDC_DATA_TYPES).default('availability'),
+      '"availability" = ISP-reported coverage files (by state and provider). "challenge" = consumer and government dispute records.',
+    ),
+    category: blankAsUnset(
+      z.enum([...AVAILABILITY_CATEGORIES, ...CHALLENGE_CATEGORIES]).optional(),
+      'File category for the selected data type. Summary, State, and Provider are availability categories. The other categories are for challenge data.',
+    ),
+    technology_type: blankAsUnset(
+      z.enum(['Fixed Broadband', 'Mobile Broadband', 'Mobile Voice']).optional(),
+      'Filter availability data to a specific technology type. Omit for challenge data.',
+    ),
+    state: blankAsUnset(
+      z
+        .string()
+        .regex(/^[A-Za-z]{2}$/)
+        .optional(),
+      'Filter to one state\'s files (2-letter abbreviation, e.g., "WA").',
+    ),
+    provider_name: blankAsUnset(
+      z.string().optional(),
+      'Filter availability data by partial provider holding company name. Matching ignores case, accents, curly quotes, dash variants, and repeated whitespace; abbreviations are not expanded ("Saint Louis" does not match "St. Louis"). Omit for challenge data.',
+    ),
     limit: page.input,
     offset: z
       .number()
@@ -211,6 +208,8 @@ export const listDownloadsTool = tool(TOOL_NAME, {
   ],
 
   async handler(input, ctx) {
+    const state = input.state?.toUpperCase();
+    const providerName = input.provider_name?.trim() ? input.provider_name : undefined;
     const { limit, notice: clampNotice } = page.apply(input.limit, ctx);
     ctx.log.info('fcc_list_downloads', {
       asOfDate: input.as_of_date,
@@ -226,8 +225,8 @@ export const listDownloadsTool = tool(TOOL_NAME, {
         dataType: input.data_type,
         ...(input.category !== undefined && { category: input.category }),
         ...(input.technology_type !== undefined && { technologyType: input.technology_type }),
-        ...(input.state !== undefined && { state: input.state }),
-        ...(input.provider_name !== undefined && { providerName: input.provider_name }),
+        ...(state !== undefined && { state }),
+        ...(providerName !== undefined && { providerName }),
         limit,
         offset: input.offset,
       },
@@ -265,8 +264,8 @@ export const listDownloadsTool = tool(TOOL_NAME, {
       dataType: input.data_type,
       ...(input.category !== undefined && { category: input.category }),
       ...(input.technology_type !== undefined && { technologyType: input.technology_type }),
-      ...(input.state !== undefined && { state: input.state }),
-      ...(input.provider_name !== undefined && { providerName: input.provider_name }),
+      ...(state !== undefined && { state }),
+      ...(providerName !== undefined && { providerName }),
     };
     ctx.enrich({
       appliedFilters,

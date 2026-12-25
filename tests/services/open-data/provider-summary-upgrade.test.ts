@@ -118,7 +118,10 @@ it('refreshes a completed v1 summary without deployment downloads and resumes af
     expect(verifying.join('\n')).toContain('Upload tiers: pending');
     const live = await service.getProviderSummary('130079', createMockContext());
     expect(live?.speedTierPopulation.d_5).toBe(8952853);
-    expect(live).toMatchObject({ uploadSpeedTierPopulation: { u_4: 8952835, u_5: 3056565 } });
+    expect(live).toMatchObject({
+      uploadSpeedTierPopulation: { u_4: 8952835, u_5: 3056565 },
+      technologyPopulation: [],
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
     fetchMock.mockClear();

@@ -12,9 +12,7 @@ import { AREA_TABLE_BY_DATE } from '@/services/open-data/area-filing-periods.js'
 export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
   title: 'List Filing Periods',
   description:
-    'Lists Form 477 filing periods (June 2015 to June 2021) with Area Table availability and BDC as-of dates from the authenticated API (June 2022 onward, requires credentials). ' +
-    'When hasBdcCredentials is true, call this before fcc_list_downloads to find valid as_of_date and data_type pairs. ' +
-    'June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
+    'Lists Form 477 filing periods (June 2015 to June 2021) with historical Area Table, fcc_search_geographies, and fcc_get_provider availability, plus BDC as-of dates from the authenticated API (June 2022 onward, requires credentials). When hasBdcCredentials is true, call this before fcc_list_downloads to find valid as_of_date and data_type pairs. June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -51,7 +49,7 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
               .boolean()
               .optional()
               .describe(
-                'Whether the Form 477 filing date is accepted by the three Area Table tools. Omitted for BDC dates.',
+                'Whether the Form 477 filing date is accepted by the three Area Table tools, fcc_search_geographies, and fcc_get_provider. Omitted for BDC dates.',
               ),
           })
           .describe('A filing period entry.'),
@@ -104,7 +102,7 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
       bdcCount: bdcPeriods.length,
       hasBdcCredentials,
       dataNote:
-        'Form 477 periods with areaCoverageAvailable set to true (Yes in the Area Coverage column) can be queried without credentials. ' +
+        'Form 477 periods with areaCoverageAvailable set to true (Yes in the Area Coverage column) can be queried without credentials across the three Area Table tools, fcc_search_geographies, and fcc_get_provider. ' +
         (hasBdcCredentials
           ? 'BDC data is available here as bulk downloads only. Use fcc_list_downloads to get the file manifest for the desired date and data type, then analyze the downloaded records separately. '
           : 'BDC bulk downloads are unavailable in this deployment. ') +

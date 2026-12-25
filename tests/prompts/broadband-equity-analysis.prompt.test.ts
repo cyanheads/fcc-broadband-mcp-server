@@ -43,6 +43,10 @@ describe('broadband_equity_analysis', () => {
       expect(content.text).toContain('fcc_search_providers');
       expect(content.text).toContain('fcc_compare_areas');
       expect(content.text).toContain('as of June 2021');
+      expect(content.text).toContain('fcc_get_provider');
+      expect(content.text).not.toContain(
+        'Block offerings and provider profiles describe the network as of June 2021',
+      );
       expect(content.text).toContain('not queryable row-by-row via this server');
       expect(content.text).toContain('### Step 5');
     },
@@ -57,6 +61,19 @@ describe('broadband_equity_analysis', () => {
     { region: 11, focus: 'all' },
   ])('rejects missing or invalid required arguments: %j', (args) => {
     expect(prompt.args!.safeParse(args).success).toBe(false);
+  });
+
+  it('aligns tribal and all focus instructions with tribal_filter and geography_type="tribal" across area tools (#80)', async () => {
+    for (const focus of ['tribal', 'all'] as const) {
+      const messages = await prompt.generate(prompt.args!.parse({ region: 'AZ', focus }));
+      const content = messages[0]!.content;
+      if (content.type !== 'text') throw new Error('Expected text prompt');
+      expect(content.text).toContain('tribal_filter="T"');
+      expect(content.text).toContain('geography_type="tribal"');
+      expect(content.text).toContain('fcc_get_coverage_summary');
+      expect(content.text).toContain('fcc_find_underserved');
+      expect(content.text).toContain('fcc_compare_areas');
+    }
   });
 
   it('preserves an empty region because the current schema accepts all strings', async () => {

@@ -9,6 +9,7 @@ import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods
 import { STATE_ABBR_TO_FIPS } from '@/services/open-data/mirror/state-fips.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { TECH_CODES } from '@/services/open-data/types.js';
+import { blankAsUnset } from '../blank-as-unset.js';
 import { pageLimit } from '../page-limit.js';
 
 const TOOL_NAME = 'fcc_search_providers';
@@ -32,28 +33,26 @@ export const searchProvidersTool = tool(TOOL_NAME, {
       .string()
       .optional()
       .describe(
-        'Case-insensitive literal fragment of a filed holding company name (e.g., "mcast", "AT&T", or "_"). Blank or omitted searches every name.',
+        'Literal fragment of a filed holding company name (e.g., "mcast", "AT&T", or "_"). Matching ignores case, accents, curly quotes, dash variants, and repeated whitespace; percent signs and underscores are literal characters, and abbreviations are not expanded ("Saint Louis" does not match "St. Louis"). Blank or omitted searches every name.',
       ),
-    state: z
-      .string()
-      .regex(/^[A-Z]{2}$/)
-      .optional()
-      .describe(
-        '2-letter state abbreviation (e.g., "WA") to limit results to providers serving that state. Matches individual deployment filings, so every filter given must hold on one filing together — a provider is returned for state="WA" with tech_filter=["50"] only if it filed fiber in Washington, not if it filed fiber elsewhere and something else in Washington.',
-      ),
-    county_fips: z
-      .string()
-      .regex(/^\d{5}$/)
-      .optional()
-      .describe(
-        'Five-digit county FIPS GEOID from fcc_search_geographies, including leading zeros. When state is also set, its code must match the county prefix.',
-      ),
-    market: z
-      .enum(['consumer', 'business'])
-      .optional()
-      .describe(
-        'Require a filing offering consumer or business service. Omit to include both markets.',
-      ),
+    state: blankAsUnset(
+      z
+        .string()
+        .regex(/^[A-Za-z]{2}$/)
+        .optional(),
+      '2-letter state abbreviation (e.g., "WA") to limit results to providers serving that state. Matches individual deployment filings, so every filter given must hold on one filing together — a provider is returned for state="WA" with tech_filter=["50"] only if it filed fiber in Washington, not if it filed fiber elsewhere and something else in Washington.',
+    ),
+    county_fips: blankAsUnset(
+      z
+        .string()
+        .regex(/^\d{5}$/)
+        .optional(),
+      'Five-digit county FIPS GEOID from fcc_search_geographies, including leading zeros. When state is also set, its code must match the county prefix.',
+    ),
+    market: blankAsUnset(
+      z.enum(['consumer', 'business']).optional(),
+      'Require a filing offering consumer or business service. Omit to include both markets.',
+    ),
     tech_filter: z
       .array(z.enum(TECH_CODES))
       .optional()
@@ -233,24 +232,22 @@ export const searchProvidersTool = tool(TOOL_NAME, {
   ],
 
   async handler(input, ctx) {
-    const stateFips = input.state && STATE_ABBR_TO_FIPS.get(input.state);
-    if (input.state !== undefined && !stateFips) {
-      throw ctx.fail(
-        'unknown_state',
-        `"${input.state}" is not a USPS state or territory abbreviation.`,
-      );
+    const state = input.state?.toUpperCase();
+    const stateFips = state && STATE_ABBR_TO_FIPS.get(state);
+    if (state !== undefined && !stateFips) {
+      throw ctx.fail('unknown_state', `"${state}" is not a USPS state or territory abbreviation.`);
     }
     if (stateFips && input.county_fips && !input.county_fips.startsWith(stateFips)) {
       throw ctx.fail(
         'county_state_mismatch',
-        `County FIPS "${input.county_fips}" is outside state "${input.state}".`,
+        `County FIPS "${input.county_fips}" is outside state "${state}".`,
       );
     }
     const nameSearch = input.name_search?.trim() ? input.name_search : undefined;
     const { limit, notice: clampNotice } = page.apply(input.limit, ctx);
     ctx.log.info('fcc_search_providers', {
       nameSearch,
-      state: input.state,
+      state,
       countyFips: input.county_fips,
       market: input.market,
       techFilter: input.tech_filter,
@@ -260,7 +257,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
     const search = await service.searchProviders(
       {
         ...(nameSearch && { nameSearch }),
-        ...(input.state !== undefined && { state: input.state }),
+        ...(state !== undefined && { state }),
         ...(input.county_fips && { countyFips: input.county_fips }),
         ...(input.market && { market: input.market }),
         ...(input.tech_filter?.length && { techCodes: input.tech_filter }),
@@ -279,7 +276,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
 
     const appliedFilters = {
       ...(nameSearch && { nameSearch }),
-      ...(input.state !== undefined && { state: input.state }),
+      ...(state !== undefined && { state }),
       ...(input.county_fips && { countyFips: input.county_fips }),
       ...(input.market && { market: input.market }),
       ...(input.tech_filter?.length && { techFilter: input.tech_filter }),
@@ -329,7 +326,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
     } else if (providers.length === 0) {
       const criteria = [
         nameSearch && `name="${nameSearch}"`,
-        input.state && `state="${input.state}"`,
+        state && `state="${state}"`,
         input.county_fips && `county FIPS="${input.county_fips}"`,
         input.market && `market="${input.market}"`,
         input.tech_filter?.length && `tech codes=[${input.tech_filter.join(', ')}]`,
@@ -344,10 +341,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
        */
       const nameWithFiling =
         nameSearch &&
-        (input.state !== undefined ||
-          input.county_fips ||
-          input.market ||
-          input.tech_filter?.length);
+        (state !== undefined || input.county_fips || input.market || input.tech_filter?.length);
       notices.push(
         criteria
           ? `No providers matched ${criteria}. ${

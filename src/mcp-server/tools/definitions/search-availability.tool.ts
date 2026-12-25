@@ -1,5 +1,6 @@
 /**
- * @fileoverview FCC broadband availability search by census block — queries ISPs and speeds.
+ * @fileoverview FCC broadband availability search by census block — queries ISPs and speeds
+ * for one census block or a batch of up to 100 distinct 2010 census blocks.
  * @module mcp-server/tools/definitions/search-availability.tool
  */
 
@@ -8,23 +9,44 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
-import { TECH_CODE_LABELS, TECH_CODES } from '@/services/open-data/types.js';
+import { sortDeploymentRecords, TECH_CODE_LABELS, TECH_CODES } from '@/services/open-data/types.js';
+
+const MAX_BLOCKS_PER_CALL = 100;
+
+function formatBlockSample(blocks: readonly { blockFips: string }[], maxShown = 5): string {
+  const shown = blocks.slice(0, maxShown).map((b) => b.blockFips);
+  return blocks.length > maxShown
+    ? `${shown.join(', ')}, and ${blocks.length - maxShown} more`
+    : shown.join(', ');
+}
 
 export const searchAvailabilityTool = tool('fcc_search_availability', {
   title: 'Search Broadband Availability',
   description:
-    'Queries broadband providers and advertised consumer speeds at a census block from FCC Form 477 data (as of June 2021). Business-only filings report availability without business bandwidth. ' +
-    'Answers "which ISPs serve this location and what speeds do they offer?" — the core tool for address-level broadband lookup. ' +
-    'Requires a 15-digit census block FIPS code; use fcc_geocode_block to convert coordinates first. ' +
-    'Data reflects ISP-reported availability at the block level, which may overstate actual coverage for some addresses.',
+    'Queries broadband providers and advertised consumer speeds for one census block or a batch of up to 100 distinct 2010 census blocks from FCC Form 477 data (as of June 2021). Business-only filings report availability without business bandwidth. Answers "which ISPs serve this location and what speeds do they offer?" — the core tool for address-level broadband lookup. Accepts either a single 15-digit 2010 block FIPS code or a non-empty array of them (such as boundaryBlocks from fcc_geocode_block); requests with more than 100 distinct blocks read the first 100 in request order and return the rest in remainingBlocks. Data reflects ISP-reported availability at the block level, which may overstate actual coverage for some addresses.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
     block_fips: z
-      .string()
-      .regex(/^\d{15}$/)
+      .union([
+        z
+          .string()
+          .regex(/^\d{15}$/)
+          .describe('Single 15-digit 2010 census block FIPS code (e.g., "530330081002024").'),
+        z
+          .array(
+            z
+              .string()
+              .regex(/^\d{15}$/)
+              .describe('15-digit 2010 census block FIPS code (e.g., "530330081002024").'),
+          )
+          .min(1)
+          .describe(
+            'Non-empty array of 15-digit 2010 census block FIPS codes (e.g., boundaryBlocks from fcc_geocode_block). Duplicates are collapsed preserving request order; up to 100 distinct blocks are read per call and overflow is returned in remainingBlocks.',
+          ),
+      ])
       .describe(
-        '15-digit census block FIPS code on 2010 census boundaries, the vintage this Form 477 dataset is keyed by (e.g., "530330081002024"). Obtain from fcc_geocode_block using address coordinates — a 2020-vintage block ID matches no deployment row.',
+        'One 15-digit census block FIPS code or a non-empty array of them on 2010 census boundaries, the vintage this Form 477 dataset is keyed by (e.g., "530330081002024"). Obtain from fcc_geocode_block using address coordinates — a 2020-vintage block ID matches no deployment row. Up to 100 distinct blocks are read per call.',
       ),
     tech_filter: z
       .array(z.enum(TECH_CODES))
@@ -48,11 +70,38 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
   }),
 
   output: z.object({
-    blockFips: z.string().describe('The queried census block FIPS code.'),
+    blockFips: z
+      .string()
+      .optional()
+      .describe(
+        'The queried census block FIPS code. Present only when one distinct block was requested; omitted for multi-block queries.',
+      ),
+    blocks: z
+      .array(
+        z
+          .object({
+            blockFips: z.string().describe('15-digit 2010 census block FIPS code.'),
+            totalProviders: z
+              .number()
+              .describe(
+                'Number of distinct holding companies offering matching service at this block after filters.',
+              ),
+            hasFiling: z
+              .boolean()
+              .describe(
+                'Whether the FCC Form 477 deployment dataset has any filing for this block before filters are applied.',
+              ),
+          })
+          .describe('Per-block availability summary.'),
+      )
+      .describe('Per-block summaries for every block read in this call, in request order.'),
     providers: z
       .array(
         z
           .object({
+            blockFips: z
+              .string()
+              .describe('15-digit 2010 census block FIPS code where this offering is reported.'),
             providerId: z.string().describe('FCC-assigned Form 477 filing number.'),
             providerName: z.string().describe('Registered provider name.'),
             frn: z
@@ -89,12 +138,20 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
             consumer: z.boolean().describe('Whether this offering serves consumers.'),
             business: z.boolean().describe('Whether this offering serves businesses.'),
           })
-          .describe('One ISP offering at this census block.'),
+          .describe('One ISP offering at a queried census block.'),
       )
-      .describe('ISP offerings reported for this census block.'),
+      .describe('ISP offerings reported across the queried census blocks, in deterministic order.'),
     totalProviders: z
       .number()
-      .describe('Total number of distinct holding companies offering service at this block.'),
+      .describe(
+        'Total number of distinct holding companies offering matching service across all read blocks.',
+      ),
+    remainingBlocks: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Distinct requested block FIPS codes beyond the 100-block per-call cap, in request order. Pass this array as block_fips in a follow-up call.',
+      ),
     dataVintage: z
       .string()
       .describe(
@@ -129,7 +186,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       .string()
       .optional()
       .describe(
-        'Recovery hint when no providers match or the FCC identity details are temporarily unavailable for some mirrored offerings.',
+        'Guidance for over-100 block overflow (remainingBlocks), blocks with no FCC filings versus filtered-out offerings, or temporarily unavailable mirrored identity details.',
       ),
   },
 
@@ -156,41 +213,76 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
     {
       reason: 'block_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No providers in the FCC dataset for this census block.',
+      when: 'No providers in the FCC dataset for any queried census block (when unfiltered).',
       recovery:
-        'Block may be non-residential or have no reported coverage. Try fcc_geocode_block to verify the FIPS code or check a nearby block.',
+        'Blocks may be non-residential, 2020-vintage, or have no reported coverage. Try fcc_geocode_block to verify 2010 block FIPS codes or check nearby blocks.',
     },
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('fcc_search_availability', { blockFips: input.block_fips });
+    const rawBlocks = Array.isArray(input.block_fips) ? input.block_fips : [input.block_fips];
+    const distinctBlocks = [...new Set(rawBlocks)];
+    const blocksToRead = distinctBlocks.slice(0, MAX_BLOCKS_PER_CALL);
+    const remainingBlocks = distinctBlocks.slice(MAX_BLOCKS_PER_CALL);
+    const singleBlock = distinctBlocks.length === 1 ? blocksToRead[0] : undefined;
+
+    ctx.log.info('fcc_search_availability', {
+      blockCount: distinctBlocks.length,
+      readBlockCount: blocksToRead.length,
+      ...(singleBlock !== undefined && { blockFips: singleBlock }),
+    });
     const service = getOpenDataService();
 
+    const filedBlocks = new Set<string>();
+    const notices: string[] = [];
     const records = await service.getDeploymentByBlock(
-      input.block_fips,
+      singleBlock ?? blocksToRead,
       {
         ...(input.tech_filter?.length && { techCodes: input.tech_filter }),
         ...(input.min_speed_down !== undefined && { minSpeedDown: input.min_speed_down }),
         ...(input.consumer !== undefined && { consumer: input.consumer }),
+        filedBlocks,
+        notices,
       },
       ctx,
     );
 
-    if (
-      records.length === 0 &&
-      !input.tech_filter?.length &&
-      input.min_speed_down === undefined &&
-      input.consumer === undefined
-    ) {
-      throw ctx.fail(
-        'block_not_found',
-        `No broadband providers found for census block ${input.block_fips}. The block may be non-residential or have no reported coverage.`,
-      );
+    const sortedRecords = sortDeploymentRecords(records, blocksToRead);
+    const holdingCompanyNumbers = new Set<string>();
+    const hoconumsByBlock = new Map<string, Set<string>>();
+
+    for (const r of sortedRecords) {
+      filedBlocks.add(r.blockFips);
+      holdingCompanyNumbers.add(r.hoconum);
+      let blockHoconums = hoconumsByBlock.get(r.blockFips);
+      if (!blockHoconums) {
+        blockHoconums = new Set<string>();
+        hoconumsByBlock.set(r.blockFips, blockHoconums);
+      }
+      blockHoconums.add(r.hoconum);
     }
 
-    const holdingCompanyNumbers = new Set(records.map((r) => r.hoconum));
+    const blocks = blocksToRead.map((blockFips) => ({
+      blockFips,
+      totalProviders: hoconumsByBlock.get(blockFips)?.size ?? 0,
+      hasFiling: filedBlocks.has(blockFips),
+    }));
 
-    const providers = records.map((r) => ({
+    const hasActiveFilter =
+      Boolean(input.tech_filter?.length) ||
+      input.min_speed_down !== undefined ||
+      input.consumer !== undefined;
+
+    if (!hasActiveFilter && remainingBlocks.length === 0 && !blocks.some((b) => b.hasFiling)) {
+      const msg =
+        singleBlock !== undefined
+          ? `No broadband providers found for census block ${singleBlock}. The block may be non-residential or have no reported coverage.`
+          : `No broadband providers found for any of the ${blocksToRead.length} queried census blocks (${formatBlockSample(blocks)}). The blocks may be non-residential, 2020-vintage, or have no reported coverage.`;
+      throw ctx.fail('block_not_found', msg);
+    }
+
+    const providers = sortedRecords.map((r) => ({
+      blockFips: r.blockFips,
       providerId: r.providerId,
       providerName: r.providerName,
       ...(r.frn && { frn: r.frn }),
@@ -208,9 +300,10 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
     }));
 
     ctx.log.info('fcc_search_availability succeeded', {
-      blockFips: input.block_fips,
-      recordCount: records.length,
+      readBlockCount: blocksToRead.length,
+      recordCount: sortedRecords.length,
       distinctHolcos: holdingCompanyNumbers.size,
+      ...(remainingBlocks.length > 0 && { remainingBlockCount: remainingBlocks.length }),
     });
 
     const appliedFilters = {
@@ -219,34 +312,95 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       ...(input.consumer !== undefined && { consumerFilter: input.consumer }),
     };
     ctx.enrich({ appliedFilters });
+
+    const noFilingBlocks = blocks.filter((b) => !b.hasFiling);
+    const filteredOutBlocks = blocks.filter((b) => b.hasFiling && b.totalProviders === 0);
+
     if (providers.length === 0) {
-      ctx.enrich.notice(
-        `No providers found for block ${input.block_fips} with the current filters. Try removing tech or speed filters, or verify the FIPS code with fcc_geocode_block.`,
+      if (filteredOutBlocks.length > 0 && noFilingBlocks.length === 0) {
+        notices.push(
+          singleBlock !== undefined
+            ? `FCC Form 477 filings exist for block ${singleBlock}, but none matched the current filters. Try removing tech, speed, or service-type filters.`
+            : `FCC Form 477 filings exist for all ${blocks.length} queried blocks, but none matched the current filters. Try removing tech, speed, or service-type filters.`,
+        );
+      } else if (noFilingBlocks.length > 0 && filteredOutBlocks.length === 0) {
+        const filterNote = hasActiveFilter ? ' (independent of active filters)' : '';
+        notices.push(
+          singleBlock !== undefined
+            ? `No FCC Form 477 filings exist for block ${singleBlock}${filterNote}. Verify the 2010 FIPS code with fcc_geocode_block or check a nearby block.`
+            : `No FCC Form 477 filings exist for any of the ${blocks.length} queried blocks${filterNote}. Verify the 2010 FIPS codes with fcc_geocode_block or check nearby blocks.`,
+        );
+      } else {
+        notices.push(
+          `No offerings matched the current filters: ${filteredOutBlocks.length} block(s) had FCC filings excluded by filters (${formatBlockSample(filteredOutBlocks)}), and ${noFilingBlocks.length} block(s) had no FCC Form 477 filings at all (${formatBlockSample(noFilingBlocks)}). Try relaxing filters or verifying the unfiled FIPS codes with fcc_geocode_block.`,
+        );
+      }
+    } else if (noFilingBlocks.length > 0) {
+      notices.push(
+        `No FCC Form 477 filings exist for ${noFilingBlocks.length} of ${blocks.length} read blocks (${formatBlockSample(noFilingBlocks)}); those blocks may be non-residential, 2020-vintage, or have no reported coverage.`,
       );
     }
 
+    if (remainingBlocks.length > 0) {
+      notices.push(
+        `Read the first ${MAX_BLOCKS_PER_CALL} of ${distinctBlocks.length} distinct blocks; ${remainingBlocks.length} block(s) remain in remainingBlocks. Pass remainingBlocks as block_fips in your next fcc_search_availability call.`,
+      );
+    }
+
+    if (notices.length > 0) {
+      ctx.enrich.notice(notices.join(' '));
+    }
+
     return {
-      blockFips: input.block_fips,
+      ...(singleBlock !== undefined && { blockFips: singleBlock }),
+      blocks,
       providers,
       totalProviders: holdingCompanyNumbers.size,
+      ...(remainingBlocks.length > 0 && { remainingBlocks }),
       dataVintage: FORM477_SNAPSHOT_LABEL,
     };
   },
 
   format: (result) => {
+    const heading = result.blockFips
+      ? `## Broadband Availability — Block ${result.blockFips}`
+      : `## Broadband Availability — ${result.blocks.length} Census Blocks`;
     const lines = [
-      `## Broadband Availability — Block ${result.blockFips}`,
+      heading,
       `**Data Vintage:** ${result.dataVintage}`,
       `**Distinct Providers:** ${result.totalProviders}`,
       '',
     ];
 
+    if (result.blocks.length > 0) {
+      lines.push('### Blocks');
+      for (const b of result.blocks) {
+        lines.push(
+          `- **${b.blockFips}:** ${b.totalProviders} distinct provider(s) (hasFiling: ${b.hasFiling ? 'true' : 'false'})`,
+        );
+      }
+      lines.push('');
+    }
+
+    if (result.remainingBlocks?.length) {
+      lines.push(
+        `**Remaining Blocks (${result.remainingBlocks.length}):** ${result.remainingBlocks.join(', ')}`,
+      );
+      lines.push('');
+    }
+
     if (result.providers.length === 0) {
-      lines.push('No providers found for this census block.');
+      lines.push(
+        result.blockFips
+          ? 'No providers found for this census block.'
+          : 'No providers found for the queried census blocks.',
+      );
     } else {
       for (const p of result.providers) {
         lines.push(`### ${p.holdingCompanyName} (${p.providerName})`);
-        lines.push(`**Hoconum:** ${p.hoconum} | **Provider ID:** ${p.providerId}`);
+        lines.push(
+          `**Block:** ${p.blockFips} | **Hoconum:** ${p.hoconum} | **Provider ID:** ${p.providerId}`,
+        );
         if (p.frn) lines.push(`**FRN:** ${escapeMarkdownInline(p.frn)}`);
         if (p.dbaName) lines.push(`**DBA:** ${escapeMarkdownInline(p.dbaName)}`);
         lines.push(`**Technology:** ${p.techLabel} (code: ${p.techCode})`);

@@ -14,10 +14,16 @@ import {
   AREA_SPEED_DESCRIPTION,
   AREA_TECH_DESCRIPTION,
   AREA_TECH_FILTERS,
+  AREA_TRIBAL_DESCRIPTION,
+  AREA_TRIBAL_FILTERS,
+  AREA_URBAN_RURAL_DESCRIPTION,
+  AREA_URBAN_RURAL_FILTERS,
+  hasSegmentPopulation,
 } from '@/services/open-data/area-filters.js';
 import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
+import { blankAsUnset, blankOrEmptyArrayAsUnset } from '../blank-as-unset.js';
 
 /** FIPS codes for all 50 states + DC. */
 const ALL_STATE_FIPS = [
@@ -94,10 +100,7 @@ const SORT_METRICS: Record<string, { label: string; rank1: string }> = {
 export const compareAreasTool = tool('fcc_compare_areas', {
   title: 'Compare Broadband Coverage Across Areas',
   description:
-    'Compares broadband coverage metrics across multiple geographies of the same type and returns a ranked table sorted by unserved or underserved population. ' +
-    'Compares historical population coverage gaps; it cannot establish current BEAD eligibility or address service. ' +
-    'Compares the first 300 distinct geography IDs and discloses duplicates, unmatched IDs and excluded IDs, or set compare_all_states=true for all 50 states + DC. ' +
-    'Uses historical FCC Form 477 filings (June 2021 by default).',
+    'Compares broadband coverage metrics across multiple geographies of the same type and returns a ranked table sorted by unserved or underserved population, optionally filtered by urban/rural and tribal segment. Compares historical population coverage gaps; it cannot establish current BEAD eligibility or address service. Compares the first 300 distinct geography IDs and discloses duplicates, unmatched IDs, empty-segment IDs, and excluded IDs, or set compare_all_states=true for all 50 states + DC. Uses historical FCC Form 477 filings (June 2021 by default).',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -107,36 +110,46 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       .describe(
         'Geographic level to compare. Must be uniform across all geographies in the comparison.',
       ),
-    geography_ids: z
-      .array(z.string())
-      .min(2)
-      .optional()
-      .describe(
-        'GEOIDs to compare. Tribal GEOIDs are four digits followed by uppercase R or T. Malformed tribal IDs are reported alongside valid matches. Find IDs by name with fcc_search_geographies. The first 300 distinct IDs are retained; remaining distinct IDs are disclosed as excluded. For all 50 states, omit and set compare_all_states=true.',
-      ),
+    geography_ids: blankOrEmptyArrayAsUnset(
+      z.array(z.string()).min(2).optional(),
+      'GEOIDs to compare. Tribal GEOIDs are four digits followed by uppercase R or T. Malformed tribal IDs are reported alongside valid matches. Find IDs by name with fcc_search_geographies. The first 300 distinct IDs are retained; remaining distinct IDs are disclosed as excluded. For all 50 states, omit and set compare_all_states=true.',
+    ),
     compare_all_states: z
       .boolean()
       .default(false)
       .describe(
         'When true, compares all 50 states + DC. Overrides geography_ids. Requires geography_type="state".',
       ),
-    tech_filter: z.enum(AREA_TECH_FILTERS).default('acfow').describe(AREA_TECH_DESCRIPTION),
-    speed_down: z
-      .enum(['0.2', '4', '10', '25', '100', '250', '1000'])
-      .default('25')
-      .describe(AREA_SPEED_DESCRIPTION),
-    sort_by: z
-      .enum(['unserved_pct', 'unserved_pop', 'coverage_pct', 'competitive_pct'])
-      .default('unserved_pct')
-      .describe(
-        '"unserved_pct" = share of population with no broadband (default). "unserved_pop" = raw headcount. "coverage_pct" = share with any coverage. "competitive_pct" = share with 2+ providers. Every option ranks worst-first, so rank 1 is the highest unserved share or headcount, or the lowest coverage or competitive share.',
-      ),
+    tech_filter: blankAsUnset(z.enum(AREA_TECH_FILTERS).default('acfow'), AREA_TECH_DESCRIPTION),
+    speed_down: blankAsUnset(
+      z.enum(['0.2', '4', '10', '25', '100', '250', '1000']).default('25'),
+      AREA_SPEED_DESCRIPTION,
+    ),
+    urban_rural_filter: blankAsUnset(
+      z.enum(AREA_URBAN_RURAL_FILTERS).default('all'),
+      `${AREA_URBAN_RURAL_DESCRIPTION} Matched geographies with zero population in the selected segment are omitted from ranking and reported in emptySegmentIds.`,
+    ),
+    tribal_filter: blankAsUnset(
+      z.enum(AREA_TRIBAL_FILTERS).default('all'),
+      `${AREA_TRIBAL_DESCRIPTION} Matched geographies with zero population in the selected segment are omitted from ranking and reported in emptySegmentIds.`,
+    ),
+    sort_by: blankAsUnset(
+      z
+        .enum(['unserved_pct', 'unserved_pop', 'coverage_pct', 'competitive_pct'])
+        .default('unserved_pct'),
+      '"unserved_pct" = share of population with no broadband (default). "unserved_pop" = raw headcount. "coverage_pct" = share with any coverage. "competitive_pct" = share with 2+ providers. Every option ranks worst-first, so rank 1 is the highest unserved share or headcount, or the lowest coverage or competitive share.',
+    ),
   }),
 
   output: z.object({
     unmatchedIds: z
       .array(z.string())
       .describe('Retained geography IDs without matching Area Table data.'),
+    emptySegmentIds: z
+      .array(z.string())
+      .describe(
+        'Matched geography IDs omitted from ranking because their selected urban/rural and tribal segment has zero population.',
+      ),
     excludedIds: z
       .array(z.string())
       .describe('Distinct geography IDs beyond the first 300, which were not queried.'),
@@ -146,6 +159,8 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     geographyType: z.string().describe('Geography type compared.'),
     techFilter: z.string().describe('Technology filter applied.'),
     speedDownMbps: z.number().describe('Speed threshold in Mbps.'),
+    urbanRuralFilter: z.string().describe('Urban/rural filter applied.'),
+    tribalFilter: z.string().describe('Tribal/non-tribal filter applied.'),
     sortBy: z.string().describe('Ranking field used.'),
     areas: z
       .array(
@@ -180,13 +195,15 @@ export const compareAreasTool = tool('fcc_compare_areas', {
       .string()
       .optional()
       .describe(
-        'Discloses unmatched, excluded or duplicate IDs and optional name lookup outcomes.',
+        'Discloses unmatched, empty-segment, excluded or duplicate IDs and optional name lookup outcomes.',
       ),
     appliedFilters: z
       .object({
         geographyType: z.string().describe('Geographic level compared.'),
         techFilter: z.string().describe('Technology filter applied.'),
         speedDownMbps: z.number().describe('Download speed threshold in Mbps.'),
+        urbanRuralFilter: z.string().describe('Urban/rural filter applied.'),
+        tribalFilter: z.string().describe('Tribal/non-tribal filter applied.'),
         sortBy: z.string().describe('Field used for ranking.'),
         areasCompared: z.number().describe('Total number of geographies compared.'),
       })
@@ -200,6 +217,8 @@ export const compareAreasTool = tool('fcc_compare_areas', {
           `- **Geography:** ${filters.geographyType}`,
           `- **Tech filter:** ${filters.techFilter}`,
           `- **Speed threshold:** ${filters.speedDownMbps} Mbps`,
+          `- **Area filter:** ${filters.urbanRuralFilter}`,
+          `- **Tribal filter:** ${filters.tribalFilter}`,
           `- **Sorted by:** ${filters.sortBy}`,
           `- **Areas compared:** ${filters.areasCompared}`,
         ].join('\n'),
@@ -210,9 +229,9 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     {
       reason: 'no_data_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No area table data found for any of the requested geography IDs.',
+      when: 'No Area Table rows exist for any of the requested geography IDs in the selected filing.',
       recovery:
-        'Verify FIPS codes match the geography_type. Check format: state=2 digits, county=5 digits, cd=4 digits.',
+        'Geography IDs can differ between Form 477 filings. Call fcc_search_geographies with the same as_of_date to check IDs for that filing year, or try another as_of_date.',
     },
     {
       reason: 'invalid_all_states_combo',
@@ -283,6 +302,8 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     ctx.log.info('fcc_compare_areas', {
       geographyType: input.geography_type,
       geoCount: geoIds.length,
+      urbanRuralFilter: input.urban_rural_filter,
+      tribalFilter: input.tribal_filter,
       sortBy: input.sort_by,
     });
 
@@ -298,15 +319,30 @@ export const compareAreasTool = tool('fcc_compare_areas', {
         geographyIds: queryIds,
         techFilter: input.tech_filter,
         speedDown: input.speed_down,
+        urbanRuralFilter: input.urban_rural_filter,
+        tribalFilter: input.tribal_filter,
       },
       requestCtx,
     );
 
     const matchedIds = new Set(stats.map((s) => s.id));
+    const populatedStats = stats.filter(hasSegmentPopulation);
+    const emptySegmentSet = new Set(stats.filter((s) => !hasSegmentPopulation(s)).map((s) => s.id));
+    const emptySegmentIds = geoIds.filter((id) => emptySegmentSet.has(id));
     const unmatchedIds = geoIds.filter((id) => !matchedIds.has(id));
+    const wellFormedUnmatchedIds = unmatchedIds.filter((id) => !malformedTribalIds.has(id));
     const disclosures = [
       ...(unmatchedIds.length
-        ? [`Unmatched retained IDs (${unmatchedIds.length}): ${unmatchedIds.join(', ')}.`]
+        ? [
+            wellFormedUnmatchedIds.length > 0
+              ? `Unmatched retained IDs (${unmatchedIds.length}): ${unmatchedIds.join(', ')}. No Area Table rows were found in the ${input.as_of_date} filing; geography IDs can differ between Form 477 filings, so call fcc_search_geographies with as_of_date="${input.as_of_date}" to check IDs for that filing year or try another filing date.`
+              : `Unmatched retained IDs (${unmatchedIds.length}): ${unmatchedIds.join(', ')}.`,
+          ]
+        : []),
+      ...(emptySegmentIds.length
+        ? [
+            `Empty-segment IDs (${emptySegmentIds.length}, zero population in selected segment): ${emptySegmentIds.join(', ')}.`,
+          ]
         : []),
       ...(queryIds.length < geoIds.length
         ? [
@@ -323,15 +359,22 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     if (stats.length === 0) {
       throw ctx.fail(
         'no_data_found',
-        `No area data found for ${geoIds.length} ${input.geography_type} geography IDs. ${disclosures.join(' ')}`,
-        { unmatchedIds, excludedIds, duplicateIds },
+        `No Area Table rows found for ${geoIds.length} ${input.geography_type} geography IDs in the ${input.as_of_date} filing. ${disclosures.join(' ')}`,
+        {
+          unmatchedIds,
+          excludedIds,
+          duplicateIds,
+          recovery: {
+            hint: `Geography IDs can differ between Form 477 filings. Call fcc_search_geographies with as_of_date="${input.as_of_date}" to check IDs for that filing year, or try another as_of_date.`,
+          },
+        },
       );
     }
-    // Compute derived metrics and sort
-    const enriched = stats.map((s) => {
-      const coveragePct = s.total > 0 ? ((s.total - s.noCoverage) / s.total) * 100 : 0;
-      const unservedPct = s.total > 0 ? (s.noCoverage / s.total) * 100 : 0;
-      const competitivePct = s.total > 0 ? ((s.twoProviders + s.threeOrMore) / s.total) * 100 : 0;
+    // Compute derived metrics and sort populated areas only
+    const enriched = populatedStats.map((s) => {
+      const coveragePct = ((s.total - s.noCoverage) / s.total) * 100;
+      const unservedPct = (s.noCoverage / s.total) * 100;
+      const competitivePct = ((s.twoProviders + s.threeOrMore) / s.total) * 100;
       return {
         id: s.id,
         noCoverage: s.noCoverage,
@@ -365,19 +408,21 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     const ids = sorted.map((s) => s.id);
     const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
     const names =
-      (await readOptionalNames(
-        () =>
-          service.getGeographyNames(
-            input.geography_type,
+      (ids.length > 0
+        ? await readOptionalNames(
+            () =>
+              service.getGeographyNames(
+                input.geography_type,
+                ids,
+                requestCtx,
+                input.as_of_date,
+                availability,
+              ),
             ids,
-            requestCtx,
-            input.as_of_date,
             availability,
-          ),
-        ids,
-        availability,
-        requestCtx.signal,
-      )) ?? new Map<string, string>();
+            requestCtx.signal,
+          )
+        : undefined) ?? new Map<string, string>();
     disclosures.push(...geographyNameNotices(ids, names, availability.unavailableIds));
     if (disclosures.length) ctx.enrich.notice(disclosures.join(' '));
 
@@ -403,6 +448,8 @@ export const compareAreasTool = tool('fcc_compare_areas', {
         geographyType: input.geography_type,
         techFilter: input.tech_filter,
         speedDownMbps: parseFloat(input.speed_down),
+        urbanRuralFilter: input.urban_rural_filter,
+        tribalFilter: input.tribal_filter,
         sortBy: input.sort_by,
         areasCompared: areas.length,
       },
@@ -410,11 +457,14 @@ export const compareAreasTool = tool('fcc_compare_areas', {
 
     return {
       unmatchedIds,
+      emptySegmentIds,
       excludedIds,
       duplicateIds,
       geographyType: input.geography_type,
       techFilter: input.tech_filter,
       speedDownMbps: parseFloat(input.speed_down),
+      urbanRuralFilter: input.urban_rural_filter,
+      tribalFilter: input.tribal_filter,
       sortBy: input.sort_by,
       areas,
       totalAreas: areas.length,
@@ -431,25 +481,38 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     const sortedBy = metric
       ? `${metric.label} (worst first — rank 1 has the ${metric.rank1})`
       : result.sortBy;
+    const urLabel =
+      result.urbanRuralFilter === 'R' ? 'Rural' : result.urbanRuralFilter === 'U' ? 'Urban' : 'All';
+    const trLabel =
+      result.tribalFilter === 'T' ? 'Tribal' : result.tribalFilter === 'N' ? 'Non-tribal' : 'All';
 
     const lines = [
       `## Broadband Coverage Comparison`,
       `**Geography Type:** ${result.geographyType} | **Tech:** ${result.techFilter} | **Speed:** ${result.speedDownMbps} Mbps | **Sorted By:** ${sortedBy}`,
+      `**Area Filter:** ${urLabel} (${result.urbanRuralFilter}) | **Tribal Filter:** ${trLabel} (${result.tribalFilter})`,
       `**Data Vintage:** ${result.dataVintage} | **Areas Compared:** ${result.totalAreas}`,
       ...(result.vintageNotice ? [`> ${result.vintageNotice}`] : []),
       `**Unmatched IDs:** ${result.unmatchedIds.join(', ') || 'none'}`,
+      `**Empty-Segment IDs:** ${result.emptySegmentIds.join(', ') || 'none'}`,
       `**Excluded IDs:** ${result.excludedIds.join(', ') || 'none'}`,
       `**Duplicate IDs:** ${result.duplicateIds.join(', ') || 'none'}`,
-      '',
-      `| Rank | Name (GEOID) | Total Pop | No Coverage | 1 Provider | 2 Providers | 3+ Providers | Unserved% | Coverage% | Competitive% |`,
-      `|:-----|:-------------|:----------|:------------|:-----------|:------------|:-------------|:----------|:----------|:-------------|`,
     ];
 
-    for (const a of result.areas) {
-      const geoLabel = a.name ? `${a.name} (${a.id})` : a.id;
+    if (result.areas.length === 0) {
+      lines.push('\nNo matched areas had population in the selected segment.');
+    } else {
       lines.push(
-        `| ${a.rank} | ${geoLabel} | ${a.total.toLocaleString()} | ${a.noCoverage.toLocaleString()} | ${a.oneProvider.toLocaleString()} | ${a.twoProviders.toLocaleString()} | ${a.threeOrMore.toLocaleString()} | ${a.unservedPct}% | ${a.coveragePct}% | ${a.competitivePct}% |`,
+        '',
+        `| Rank | Name (GEOID) | Total Pop | No Coverage | 1 Provider | 2 Providers | 3+ Providers | Unserved% | Coverage% | Competitive% |`,
+        `|:-----|:-------------|:----------|:------------|:-----------|:------------|:-------------|:----------|:----------|:-------------|`,
       );
+
+      for (const a of result.areas) {
+        const geoLabel = a.name ? `${a.name} (${a.id})` : a.id;
+        lines.push(
+          `| ${a.rank} | ${geoLabel} | ${a.total.toLocaleString()} | ${a.noCoverage.toLocaleString()} | ${a.oneProvider.toLocaleString()} | ${a.twoProviders.toLocaleString()} | ${a.threeOrMore.toLocaleString()} | ${a.unservedPct}% | ${a.coveragePct}% | ${a.competitivePct}% |`,
+        );
+      }
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

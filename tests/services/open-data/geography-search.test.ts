@@ -94,7 +94,7 @@ describe('geography lookup', () => {
     const url = new URL(fetchMock.mock.calls[0]![0]);
     expect(url.pathname).toBe('/resource/v5vt-e7vw.json');
     expect(url.searchParams.get('$where')).toBe(
-      "year='2021' AND type in ('state','county','cd','place','cbsa','tribal') AND contains(upper(name),'CASPER')",
+      "year='2021' AND type in ('state','county','cd','place','cbsa','tribal') AND contains(unaccent(upper(name)),'CASPER')",
     );
     expect(url.searchParams.get('$group')).toBe('type,geoid,name');
     expect(url.searchParams.get('$order')).toBe('name,type,geoid');
@@ -108,18 +108,29 @@ describe('geography lookup', () => {
     ["O'Brien%", "O''BRIEN\\%"],
     ["O'Brien_", "O''BRIEN\\_"],
     ["O'Brien\\%_", "O''BRIEN\\\\\\%\\_"],
-  ])('preserves literal WHERE matching for %j', async (name, escaped) => {
-    const fetchMock = vi.fn().mockResolvedValue(Response.json([]));
-    vi.stubGlobal('fetch', fetchMock);
-    await expect(
-      service().searchGeographies({ name, limit: 20, offset: 0 }, createMockContext()),
-    ).resolves.toEqual({ geographies: [] });
-    const where = new URL(fetchMock.mock.calls[0]![0]).searchParams.get('$where');
-    expect(where).toBe(
-      `year='2021' AND type in ('state','county','cd','place','cbsa','tribal') AND contains(upper(name),'${escaped}')`,
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
+    ['Dona Ana', 'DONA ANA'],
+    ['Doña Ana', 'DONA ANA'],
+    ['Mayaguez', 'MAYAGUEZ'],
+    ['Coeur d\u2019Alene', "COEUR D''ALENE"],
+    ['Winston\u2013Salem', 'WINSTON-SALEM'],
+    ['Dona   Ana', 'DONA ANA'],
+    ['\uFF05', '\uFF05'],
+    ['\uFF3F', '\uFF3F'],
+  ])(
+    'folds accents, quotes, dashes, and whitespace while keeping wildcards literal for %j',
+    async (name, escaped) => {
+      const fetchMock = vi.fn().mockResolvedValue(Response.json([]));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(
+        service().searchGeographies({ name, limit: 20, offset: 0 }, createMockContext()),
+      ).resolves.toEqual({ geographies: [] });
+      const where = new URL(fetchMock.mock.calls[0]![0]).searchParams.get('$where');
+      expect(where).toBe(
+        `year='2021' AND type in ('state','county','cd','place','cbsa','tribal') AND contains(unaccent(upper(name)),'${escaped}')`,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('walks disjoint pages without collapsing same-name matches or retaining stale continuation', async () => {
     const rows = [
@@ -189,6 +200,63 @@ describe('geography lookup', () => {
     await expect(
       service().searchGeographies({ name: 'Casper', limit: 20, offset: 0 }, createMockContext()),
     ).rejects.toThrow('incomplete match');
+  });
+
+  it('scopes geography search to the requested filing year without cross-year fallback', async () => {
+    const fetchMock = vi.fn((url: string) => {
+      const where = new URL(url).searchParams.get('$where') ?? '';
+      if (where.includes("year='2016'") && where.includes("'VALDEZ-CORDOVA'")) {
+        return Promise.resolve(
+          Response.json([
+            { type: 'county', geoid: '02261', name: 'Valdez-Cordova Census Area, AK' },
+          ]),
+        );
+      }
+      if (where.includes("year='2020'") && where.includes("'CHUGACH'")) {
+        return Promise.resolve(
+          Response.json([{ type: 'county', geoid: '02063', name: 'Chugach Census Area, AK' }]),
+        );
+      }
+      return Promise.resolve(Response.json([]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const svc = service();
+
+    await expect(
+      svc.searchGeographies(
+        { asOfDate: '2016-12-31', name: 'Valdez-Cordova', limit: 20, offset: 0 },
+        createMockContext(),
+      ),
+    ).resolves.toEqual({
+      geographies: [
+        { geography_type: 'county', geography_id: '02261', name: 'Valdez-Cordova Census Area, AK' },
+      ],
+    });
+
+    await expect(
+      svc.searchGeographies(
+        { asOfDate: '2016-12-31', name: 'Chugach', limit: 20, offset: 0 },
+        createMockContext(),
+      ),
+    ).resolves.toEqual({ geographies: [] });
+
+    await expect(
+      svc.searchGeographies(
+        { asOfDate: '2020-06-30', name: 'Chugach', limit: 20, offset: 0 },
+        createMockContext(),
+      ),
+    ).resolves.toEqual({
+      geographies: [
+        { geography_type: 'county', geography_id: '02063', name: 'Chugach Census Area, AK' },
+      ],
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const urls = fetchMock.mock.calls.map(([u]) => new URL(u));
+    expect(urls[0]?.searchParams.get('$where')).toContain("year='2016'");
+    expect(urls[1]?.searchParams.get('$where')).toContain("year='2016'");
+    expect(urls[2]?.searchParams.get('$where')).toContain("year='2020'");
+    expect(urls[2]?.searchParams.get('$group')).toBe('type,geoid,name');
   });
 
   it('names the nation locally before consulting either mirror or network', async () => {

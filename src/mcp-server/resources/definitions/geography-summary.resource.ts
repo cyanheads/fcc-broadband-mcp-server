@@ -5,7 +5,10 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
+import {
+  FORM477_SNAPSHOT_LABEL,
+  LATEST_AREA_FILING_DATE,
+} from '@/services/open-data/area-filing-periods.js';
 import { geographyNameNotices, readOptionalNames } from '@/services/open-data/name-lookup.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
@@ -106,16 +109,16 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
     ]);
 
     /*
-     * No Area Table rows at all means the GEOID identifies no geography — a
-     * distinct answer from a geography whose rows report zero population, which
-     * still comes back as segments and reads as genuine zero coverage below.
+     * No Area Table rows at all means the GEOID has no rows in the June 2021
+     * filing — distinct from a geography whose rows report zero population,
+     * which still comes back as segments and reads as genuine zero coverage below.
      */
     if (segments.length === 0) {
       throw notFound(
-        `No area data found for geography type="${params.type}", id="${params.type === 'nation' ? '0' : params.id}". The GEOID matches no geography in the FCC Area Table.`,
+        `No Area Table rows found for geography type="${params.type}", id="${geographyId}" in the ${LATEST_AREA_FILING_DATE} (June 2021) filing. Geography IDs can differ between Form 477 filings.`,
         {
           recovery: {
-            hint: 'Verify the GEOID identifies a real geography of this type, or query a broader type such as county or state.',
+            hint: `Call fcc_search_geographies with as_of_date="${LATEST_AREA_FILING_DATE}" to check June 2021 IDs, or call fcc_get_coverage_summary with an earlier as_of_date if this ID belongs to a prior filing.`,
           },
         },
       );

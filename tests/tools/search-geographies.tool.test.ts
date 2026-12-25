@@ -99,10 +99,31 @@ describe('fcc_search_geographies', () => {
     const params = new URL(fetchMock.mock.calls[0]![0]).searchParams;
     expect(params.get('$limit')).toBe('21');
     expect(params.get('$offset')).toBe('0');
-    expect(params.get('$where')).toContain("contains(upper(name),'CASPER')");
+    expect(params.get('$where')).toContain("contains(unaccent(upper(name)),'CASPER')");
     expect(params.get('$where')).toContain(
       "type in ('state','county','cd','place','cbsa','tribal')",
     );
+  });
+
+  it('folds accented, curly-quote, dash, and multi-space queries while returning filed spellings on both surfaces', async () => {
+    const liveFixture = [
+      { type: 'county', geoid: '35013', name: 'Doña Ana County, NM' },
+      { type: 'place', geoid: '3521110', name: 'Doña Ana, NM' },
+    ];
+    const fetchMock = vi.fn().mockResolvedValue(Response.json(liveFixture));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await runToolContract(searchGeographiesTool, { name: 'Dona   Ana' });
+    expect(result.isError).toBeFalsy();
+    expect(new URL(fetchMock.mock.calls[0]![0]).searchParams.get('$where')).toContain(
+      "contains(unaccent(upper(name)),'DONA ANA')",
+    );
+    expect(result.structuredContent).toMatchObject({
+      geographies: [
+        { geography_type: 'county', geography_id: '35013', name: 'Doña Ana County, NM' },
+        { geography_type: 'place', geography_id: '3521110', name: 'Doña Ana, NM' },
+      ],
+    });
+    expect(JSON.stringify(result.content)).toContain('Doña Ana County, NM');
   });
 
   it.each([
@@ -114,6 +135,9 @@ describe('fcc_search_geographies', () => {
     { name: 'a', offset: -1 },
     { name: 'a', offset: 0.5 },
     { name: 'a', geography_type: 'nation' },
+    { name: 'a', as_of_date: '2015-12-31' },
+    { name: 'a', as_of_date: '2022-06-30' },
+    { name: 'a', as_of_date: '2021-6-30' },
   ])('rejects invalid input %j before network access', async (input) => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -310,5 +334,88 @@ describe('fcc_search_geographies', () => {
         expect.stringContaining("id='5613150'"),
       ]),
     );
+  });
+
+  describe('as_of_date filing-year vintage (#78)', () => {
+    it('resolves Valdez-Cordova in 2016-12-31, returns empty for Chugach in 2016-12-31, and resolves Chugach in default/blank/2020', async () => {
+      const fetchMock = vi.fn((url: string) => {
+        const params = new URL(url).searchParams;
+        const where = params.get('$where') ?? '';
+        if (where.includes("year='2016'") && where.includes("'VALDEZ-CORDOVA'")) {
+          return Promise.resolve(
+            Response.json([
+              { type: 'county', geoid: '02261', name: 'Valdez-Cordova Census Area, AK' },
+            ]),
+          );
+        }
+        if (
+          (where.includes("year='2021'") || where.includes("year='2020'")) &&
+          where.includes("'CHUGACH'")
+        ) {
+          // Existing $group: 'type,geoid,name' collapses doubled 2020 rows upstream.
+          expect(params.get('$group')).toBe('type,geoid,name');
+          return Promise.resolve(
+            Response.json([{ type: 'county', geoid: '02063', name: 'Chugach Census Area, AK' }]),
+          );
+        }
+        return Promise.resolve(Response.json([]));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const valdez2016 = await runToolContract(searchGeographiesTool, {
+        name: 'Valdez-Cordova',
+        as_of_date: '2016-12-31',
+      });
+      expect(valdez2016.isError).toBeFalsy();
+      expect(valdez2016.structuredContent).toMatchObject({
+        geographies: [
+          {
+            geography_type: 'county',
+            geography_id: '02261',
+            name: 'Valdez-Cordova Census Area, AK',
+          },
+        ],
+        count: 1,
+        dataVintage: '2016',
+      });
+      expect(JSON.stringify(valdez2016.content)).toContain('02261');
+      expect(JSON.stringify(valdez2016.content)).toContain('**Data Vintage:** 2016');
+
+      const chugach2016 = await runToolContract(searchGeographiesTool, {
+        name: 'Chugach',
+        as_of_date: '2016-12-31',
+      });
+      expect(chugach2016.isError).toBeFalsy();
+      expect(chugach2016.structuredContent).toMatchObject({
+        geographies: [],
+        count: 0,
+        dataVintage: '2016',
+        notice: expect.stringContaining('as_of_date'),
+      });
+
+      const chugachDefault = await runToolContract(searchGeographiesTool, { name: 'Chugach' });
+      const chugachBlank = await runToolContract(searchGeographiesTool, {
+        name: 'Chugach',
+        as_of_date: '' as never,
+      });
+      expect(chugachDefault.structuredContent).toMatchObject({
+        geographies: [{ geography_type: 'county', geography_id: '02063' }],
+        dataVintage: '2021',
+      });
+      expect(chugachBlank.structuredContent).toEqual(chugachDefault.structuredContent);
+
+      const chugach2020 = await runToolContract(searchGeographiesTool, {
+        name: 'Chugach',
+        as_of_date: '2020-06-30',
+      });
+      expect(chugach2020.isError).toBeFalsy();
+      expect(chugach2020.structuredContent).toMatchObject({
+        geographies: [{ geography_type: 'county', geography_id: '02063' }],
+        count: 1,
+        dataVintage: '2020',
+      });
+      expect(JSON.stringify(chugach2020.content)).toContain('**Data Vintage:** 2020');
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    });
   });
 });

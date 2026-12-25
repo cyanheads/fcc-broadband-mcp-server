@@ -15,6 +15,11 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import {
+  type AreaFilingDate,
+  DEPLOYMENT_TABLE_BY_DATE,
+  PROVIDER_TABLE_BY_DATE,
+} from '@/services/open-data/area-filing-periods.js';
 import type { Form477Mirror } from '@/services/open-data/mirror/form477-mirror.js';
 import { MAX_SCAN_ROWS } from '@/services/open-data/mirror/stores.js';
 import { OpenDataService } from '@/services/open-data/open-data-service.js';
@@ -216,41 +221,171 @@ describe('OpenDataService sparse upstream records', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it('normalizes missing deployment fields when unfiltered and records filedBlocks', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('[{}]'));
+    vi.stubGlobal('fetch', fetchMock);
+    const filedBlocks = new Set<string>();
+    const rows = await makeService().getDeploymentByBlock(
+      '530330081021016',
+      { filedBlocks },
+      createMockContext(),
+    );
+    expect(rows).toEqual([
+      {
+        blockFips: '530330081021016',
+        providerId: '',
+        providerName: '',
+        holdingCompanyName: '',
+        hoconum: '',
+        stateAbbr: '',
+        techCode: '',
+        maxDownloadMbps: 0,
+        maxUploadMbps: 0,
+        consumer: false,
+        business: false,
+      },
+    ]);
+    expect(filedBlocks.has('530330081021016')).toBe(true);
+    const params = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+    expect(params.get('$where')).toBe("blockcode='530330081021016'");
+    expect(params.get('$order')).toBe(':id');
+    expect(params.get('$limit')).toBe(String(MAX_SCAN_ROWS));
+  });
+
   it.each([true, false])(
-    'normalizes missing deployment fields with consumer=%s filters',
+    'reads unfiltered by blockcode and filters in memory for consumer=%s while preserving filedBlocks',
     async (consumer) => {
-      const fetchMock = vi.fn<typeof fetch>(async () => new Response('[{}]'));
+      const fetchMock = vi.fn<typeof fetch>(async () =>
+        Response.json([
+          {
+            blockcode: '530330081021016',
+            provider_id: '100',
+            techcode: '50',
+            maxaddown: '200',
+            maxadup: '100',
+            consumer: consumer ? '1' : '0',
+            business: consumer ? '0' : '1',
+          },
+          {
+            blockcode: '530330081021016',
+            provider_id: '200',
+            techcode: '60',
+            maxaddown: '25',
+            maxadup: '3',
+            consumer: '1',
+            business: '1',
+          },
+          {},
+        ]),
+      );
       vi.stubGlobal('fetch', fetchMock);
+      const filedBlocks = new Set<string>();
       const rows = await makeService().getDeploymentByBlock(
         '530330081021016',
-        {
-          techCodes: ['50'],
-          minSpeedDown: 100,
-          consumer,
-        },
+        { techCodes: ['50'], minSpeedDown: 100, consumer, filedBlocks },
         createMockContext(),
       );
-      expect(rows).toEqual([
-        {
-          blockFips: '530330081021016',
-          providerId: '',
-          providerName: '',
-          holdingCompanyName: '',
-          hoconum: '',
-          stateAbbr: '',
-          techCode: '',
-          maxDownloadMbps: 0,
-          maxUploadMbps: 0,
-          consumer: false,
-          business: false,
-        },
-      ]);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.providerId).toBe('100');
+      expect(filedBlocks.has('530330081021016')).toBe(true);
       const where = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('$where');
-      expect(where).toContain("techcode IN ('50')");
-      expect(where).toContain('maxaddown>=100');
-      expect(where).toContain(consumer ? "consumer='1'" : "business='1'");
+      expect(where).toBe("blockcode='530330081021016'");
     },
   );
+
+  it('reads 100 blocks with >1,000 rows in one $order=:id $limit=50000 request and sorts deterministically (#83)', async () => {
+    const blocks100 = Array.from(
+      { length: 100 },
+      (_, i) => `36061007600${String(1000 + i).padStart(4, '0')}`,
+    );
+    // 11 rows per block = 1,100 rows (> 1,000 old default limit) in reverse order
+    const rawRows = blocks100
+      .slice()
+      .reverse()
+      .flatMap((blockcode) =>
+        Array.from({ length: 11 }, (_, j) => ({
+          blockcode,
+          hoconum: String(130020 - j),
+          techcode: '50',
+          provider_id: String(70000 + j),
+          providername: `Provider ${j}`,
+          holdingcompanyname: `Holco ${j}`,
+          stateabbr: 'NY',
+          maxaddown: '1000',
+          maxadup: '1000',
+          consumer: '1',
+          business: '1',
+        })),
+      );
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json(rawRows));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const filedBlocks = new Set<string>();
+    const rows = await makeService().getDeploymentByBlock(
+      blocks100,
+      { filedBlocks },
+      createMockContext(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const params = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+    expect(params.get('$order')).toBe(':id');
+    expect(params.get('$limit')).toBe(String(MAX_SCAN_ROWS));
+    expect(params.get('$where')).toBe(`blockcode in (${blocks100.map((b) => `'${b}'`).join(',')})`);
+    expect(rows).toHaveLength(1100);
+    expect(filedBlocks.size).toBe(100);
+    // Requested block order first, then hoconum ascending
+    expect(rows[0]).toMatchObject({ blockFips: blocks100[0], hoconum: '130010' });
+    expect(rows[10]).toMatchObject({ blockFips: blocks100[0], hoconum: '130020' });
+    expect(rows[11]).toMatchObject({ blockFips: blocks100[1], hoconum: '130010' });
+  });
+
+  it('orders duplicate (block, hoconum, techCode, providerId) offerings deterministically by dbaName, speed, and market', async () => {
+    const dcBlock = '110010010012023';
+    const base = {
+      blockcode: dcBlock,
+      provider_id: '78364',
+      frn: '0003721396',
+      providername: 'US LEC LLC',
+      holdingcompanyname: 'Windstream Holdings, Inc.',
+      hoconum: '131413',
+      stateabbr: 'DC',
+      techcode: '11',
+      maxaddown: '0',
+      maxadup: '0',
+      consumer: '0',
+      business: '1',
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json([
+        { ...base, dbaname: 'US LEC of Virginia, LLC' },
+        { ...base, dbaname: 'PAETEC Business Services', maxaddown: '50', maxadup: '10' },
+        {
+          ...base,
+          dbaname: 'PAETEC Business Services',
+          maxaddown: '0',
+          maxadup: '0',
+          consumer: '1',
+        },
+        {
+          ...base,
+          dbaname: 'PAETEC Business Services',
+          maxaddown: '0',
+          maxadup: '0',
+          consumer: '0',
+        },
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rows = await makeService().getDeploymentByBlock(dcBlock, {}, createMockContext());
+    expect(rows.map((r) => [r.dbaName, r.maxDownloadMbps, r.consumer, r.business])).toEqual([
+      ['PAETEC Business Services', 0, false, true],
+      ['PAETEC Business Services', 0, true, true],
+      ['PAETEC Business Services', 50, false, true],
+      ['US LEC of Virginia, LLC', 0, false, true],
+    ]);
+  });
 
   it('normalizes omitted area populations and labels without inventing coverage', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response('[{}]'));
@@ -625,20 +760,41 @@ describe('OpenDataService', () => {
       const where = new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$where');
       // Apostrophes are doubled so the fragment cannot terminate the literal.
       expect(where).toBe(
-        "contains(upper(holdingcompanyname),'O''HARA') AND stateabbr='WA' AND techcode IN ('50','60')",
+        "contains(unaccent(upper(holdingcompanyname)),'O''HARA') AND stateabbr='WA' AND techcode IN ('50','60')",
       );
     });
 
-    it('escapes live wildcard characters and omits blank name filters', async () => {
+    it('folds accents, curly quotes, dashes, and whitespace while keeping wildcards literal and preserving outer space', async () => {
       const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
       vi.stubGlobal('fetch', fetchMock);
-      for (const nameSearch of ['%', '_', 'AT&T', '   ']) {
+      for (const nameSearch of [
+        '%',
+        '_',
+        '\uFF05',
+        '\uFF3F',
+        'AT&T',
+        'America Movil',
+        'América Móvil',
+        'Burke\u2019s Garden',
+        'Winston\u2013Salem',
+        "Burke's  Garden",
+        '  Comcast  ',
+        '   ',
+      ]) {
         await makeService().searchProviders({ nameSearch }, createMockContext());
       }
       expect(fetchMock.mock.calls.map(([url]) => new URL(url).searchParams.get('$where'))).toEqual([
-        "contains(upper(holdingcompanyname),'\\%')",
-        "contains(upper(holdingcompanyname),'\\_')",
-        "contains(upper(holdingcompanyname),'AT&T')",
+        "contains(unaccent(upper(holdingcompanyname)),'\\%')",
+        "contains(unaccent(upper(holdingcompanyname)),'\\_')",
+        "contains(unaccent(upper(holdingcompanyname)),'\uFF05')",
+        "contains(unaccent(upper(holdingcompanyname)),'\uFF3F')",
+        "contains(unaccent(upper(holdingcompanyname)),'AT&T')",
+        "contains(unaccent(upper(holdingcompanyname)),'AMERICA MOVIL')",
+        "contains(unaccent(upper(holdingcompanyname)),'AMERICA MOVIL')",
+        "contains(unaccent(upper(holdingcompanyname)),'BURKE''S GARDEN')",
+        "contains(unaccent(upper(holdingcompanyname)),'WINSTON-SALEM')",
+        "contains(unaccent(upper(holdingcompanyname)),'BURKE''S GARDEN')",
+        "contains(unaccent(upper(holdingcompanyname)),' COMCAST ')",
         null,
       ]);
     });
@@ -1175,7 +1331,7 @@ describe('OpenDataService', () => {
       fetchMock.mockResolvedValueOnce(new Response('lookup unavailable', { status: 403 }));
       await expect(service.getAreaStatsByType(options, ctx)).rejects.toThrow();
     });
-    it('aggregates every page of a 6,262-row scan with two segments per county', async () => {
+    it('aggregates a 6,262-row scan with two segments per county in one 50,000-row request', async () => {
       // 3,131 counties × an R and a U segment — the live nationwide county
       // count, and well past the 5,000-row cap the tool used to impose.
       const rows = Array.from({ length: 3131 }, (_, i) => {
@@ -1202,13 +1358,16 @@ describe('OpenDataService', () => {
         oneProvider: 4,
         total: 6,
       });
-      expect(fetchMock).toHaveBeenCalledTimes(7); // 6 full pages + a 262-row tail
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const params = new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams;
+      expect(params.get('$limit')).toBe(String(MAX_SCAN_ROWS));
+      expect(params.get('$order')).toBe(':id');
     });
 
     it('reports scanTruncated when the live pager stops at the row ceiling', async () => {
-      // Every page comes back full, so the pager never sees the end of the match.
+      // A full 50,000-row page fills MAX_SCAN_ROWS without confirming the end.
       const fullPage = JSON.stringify(
-        Array.from({ length: 1000 }, (_, i) => areaRow(String(i).padStart(5, '0'), 'R')),
+        Array.from({ length: MAX_SCAN_ROWS }, (_, i) => areaRow(String(i).padStart(5, '0'), 'R')),
       );
       const fetchMock = vi.fn((_url: string) => Promise.resolve(jsonResponse(fullPage)));
       vi.stubGlobal('fetch', fetchMock);
@@ -1220,10 +1379,11 @@ describe('OpenDataService', () => {
 
       expect(result.scanTruncated).toBe(true);
       expect(result.scanRowCap).toBe(MAX_SCAN_ROWS);
-      expect(fetchMock).toHaveBeenCalledTimes(MAX_SCAN_ROWS / 1000);
-      expect(new Set(fetchMock.mock.calls.map(([url]) => new URL(url).pathname))).toEqual(
-        new Set(['/resource/cekp-f8tj.json']),
-      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const url = new URL(fetchMock.mock.calls[0]?.[0] as string);
+      expect(url.pathname).toBe('/resource/cekp-f8tj.json');
+      expect(url.searchParams.get('$limit')).toBe(String(MAX_SCAN_ROWS));
+      expect(url.searchParams.get('$order')).toBe(':id');
     });
 
     it('reports scanTruncated on the mirror path when rows fall short of the match', async () => {
@@ -1257,6 +1417,290 @@ describe('OpenDataService', () => {
 
       expect(result.scanTruncated).toBe(false);
       expect(result.scanRowCap).toBe(MAX_SCAN_ROWS);
+    });
+
+    it('uses MAX_SCAN_ROWS for getDeploymentByBlock (#83) and keeps other paged callers at <= 1,000', async () => {
+      const fetchMock = vi.fn<typeof fetch>(async () => Response.json([]));
+      vi.stubGlobal('fetch', fetchMock);
+      const service = makeService();
+      const ctx = createMockContext();
+
+      await service.getDeploymentByBlock('530330081021016', {}, ctx);
+      await service.getAreaSegments(
+        { geographyType: 'state', geographyId: '53', techFilter: 'acfow', speedDown: '25' },
+        ctx,
+      );
+      await service.getAreaStatsBatch(
+        { geographyType: 'state', geographyIds: ['53'], techFilter: 'acfow', speedDown: '25' },
+        ctx,
+      );
+      await service.getGeographyNames('state', ['53'], ctx);
+
+      const limits = fetchMock.mock.calls.map((call) =>
+        Number(new URL(String(call[0])).searchParams.get('$limit')),
+      );
+      expect(limits).toEqual([MAX_SCAN_ROWS, 100, 1000, 1000]);
+    });
+
+    it('reads nationwide area scans in one 50,000-row request ordered by :id (#84)', async () => {
+      const rows = Array.from({ length: 1205 }, (_, i) =>
+        areaRow(String(i + 1).padStart(5, '0'), 'R'),
+      );
+      const fetchMock = vi.fn((url: string) => {
+        const params = new URL(url).searchParams;
+        const offset = Number(params.get('$offset') ?? '0');
+        const limit = Number(params.get('$limit') ?? '1000');
+        return Promise.resolve(jsonResponse(JSON.stringify(rows.slice(offset, offset + limit))));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await makeService().getAreaStatsByType(
+        { ...NATIONWIDE_SCAN, asOfDate: '2016-12-31' },
+        createMockContext(),
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const params = new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams;
+      expect(params.get('$limit')).toBe(String(MAX_SCAN_ROWS));
+      expect(params.get('$order')).toBe(':id');
+      expect(result.scanTruncated).toBe(false);
+      expect(result.stats).toHaveLength(1205);
+    });
+
+    it('bounds fetchPagesUpTo per-page $limit to remaining maxRows without silent clipping (#84)', async () => {
+      const allRows = Array.from({ length: 600 }, (_, i) => ({ id: String(i) }));
+      const fetchMock = vi.fn((url: string) => {
+        const params = new URL(url).searchParams;
+        const offset = Number(params.get('$offset') ?? '0');
+        const limit = Number(params.get('$limit') ?? '1000');
+        return Promise.resolve(jsonResponse(JSON.stringify(allRows.slice(offset, offset + limit))));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const service = makeService() as unknown as {
+        fetchPagesUpTo: <T>(
+          datasetId: string,
+          params: Record<string, string | number | undefined>,
+          ctx: ReturnType<typeof createMockContext>,
+          maxRows: number,
+        ) => Promise<{ rows: T[]; truncated: boolean }>;
+      };
+
+      const clipped = await service.fetchPagesUpTo(
+        'xvwq-qtaj',
+        { $limit: 1000 },
+        createMockContext(),
+        500,
+      );
+      expect(clipped.rows).toHaveLength(500);
+      expect(clipped.truncated).toBe(true);
+      expect(new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$limit')).toBe(
+        '500',
+      );
+
+      fetchMock.mockClear();
+      const multiPage = await service.fetchPagesUpTo(
+        'xvwq-qtaj',
+        { $limit: 250 },
+        createMockContext(),
+        550,
+      );
+      expect(multiPage.rows).toHaveLength(550);
+      expect(multiPage.truncated).toBe(true);
+      expect(
+        fetchMock.mock.calls.map((c) => Number(new URL(c[0] as string).searchParams.get('$limit'))),
+      ).toEqual([250, 250, 50]);
+
+      fetchMock.mockClear();
+      const completed = await service.fetchPagesUpTo(
+        'xvwq-qtaj',
+        { $limit: 250 },
+        createMockContext(),
+        700,
+      );
+      expect(completed.rows).toHaveLength(600);
+      expect(completed.truncated).toBe(false);
+      expect(
+        fetchMock.mock.calls.map((c) => Number(new URL(c[0] as string).searchParams.get('$limit'))),
+      ).toEqual([250, 250, 200]);
+    });
+
+    it('pushes tribal_non filter into live getAreaStatsByType query (#80)', async () => {
+      const fetchMock = vi.fn<typeof fetch>(async () => Response.json([]));
+      vi.stubGlobal('fetch', fetchMock);
+
+      await makeService().getAreaStatsByType(
+        {
+          geographyType: 'county',
+          techFilter: 'acfow',
+          speedDown: '25',
+          urbanRuralFilter: 'all',
+          tribalFilter: 'T',
+        },
+        createMockContext(),
+      );
+
+      const where = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('$where');
+      expect(where).toContain("tribal_non='T'");
+    });
+
+    it('filters getAreaStatsBatch in memory without extra requests, preserving matched empty-segment IDs (#80)', async () => {
+      // Captured live rows for Apache County (04001) + Cochise County (04003, non-tribal only)
+      const liveRows: RawAreaRow[] = [
+        {
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          urban_rural: 'R',
+          tribal_non: 'N',
+          speed: '25',
+          has_0: '7385',
+          has_1: '2091',
+          has_2: '45',
+          has_3more: '0',
+        },
+        {
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          urban_rural: 'R',
+          tribal_non: 'T',
+          speed: '25',
+          has_0: '29833',
+          has_1: '15270',
+          has_2: '0',
+          has_3more: '0',
+        },
+        {
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          urban_rural: 'U',
+          tribal_non: 'N',
+          speed: '25',
+          has_0: '7040',
+          has_1: '1299',
+          has_2: '9',
+          has_3more: '0',
+        },
+        {
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          urban_rural: 'U',
+          tribal_non: 'T',
+          speed: '25',
+          has_0: '2264',
+          has_1: '6639',
+          has_2: '0',
+          has_3more: '0',
+        },
+        {
+          type: 'county',
+          id: '04003',
+          tech: 'acfow',
+          urban_rural: 'R',
+          tribal_non: 'N',
+          speed: '25',
+          has_0: '1200',
+          has_1: '3400',
+          has_2: '500',
+          has_3more: '100',
+        },
+        {
+          type: 'county',
+          id: '04003',
+          tech: 'acfow',
+          urban_rural: 'U',
+          tribal_non: 'N',
+          speed: '25',
+          has_0: '200',
+          has_1: '800',
+          has_2: '2000',
+          has_3more: '4000',
+        },
+      ];
+      const fetchMock = vi.fn<typeof fetch>(async () => Response.json(liveRows));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const tribalStats = await makeService().getAreaStatsBatch(
+        {
+          geographyType: 'county',
+          geographyIds: ['04001', '04003', '99999'],
+          techFilter: 'acfow',
+          speedDown: '25',
+          tribalFilter: 'T',
+        },
+        createMockContext(),
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const where = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('$where');
+      expect(where).not.toContain('tribal_non');
+      expect(where).not.toContain('urban_rural');
+      expect(tribalStats).toEqual([
+        {
+          id: '04001',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 32097,
+          oneProvider: 21909,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 54006,
+        },
+        {
+          id: '04003',
+          type: 'county',
+          tech: 'acfow',
+          speed: '25',
+          noCoverage: 0,
+          oneProvider: 0,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 0,
+        },
+      ]);
+
+      const nonTribalStats = await makeService().getAreaStatsBatch(
+        {
+          geographyType: 'county',
+          geographyIds: ['04001'],
+          techFilter: 'acfow',
+          speedDown: '25',
+          tribalFilter: 'N',
+        },
+        createMockContext(),
+      );
+      expect(nonTribalStats[0]).toMatchObject({
+        id: '04001',
+        noCoverage: 14425,
+        oneProvider: 3390,
+        twoProviders: 54,
+        threeOrMore: 0,
+        total: 17869,
+      });
+
+      const urbanTribalStats = await makeService().getAreaStatsBatch(
+        {
+          geographyType: 'county',
+          geographyIds: ['04001'],
+          techFilter: 'acfow',
+          speedDown: '25',
+          urbanRuralFilter: 'U',
+          tribalFilter: 'T',
+        },
+        createMockContext(),
+      );
+      expect(urbanTribalStats[0]).toMatchObject({
+        id: '04001',
+        noCoverage: 2264,
+        oneProvider: 6639,
+        twoProviders: 0,
+        threeOrMore: 0,
+        total: 8903,
+      });
     });
   });
 
@@ -1369,6 +1813,103 @@ describe('OpenDataService', () => {
       expect(summary?.techCodes).toEqual([]);
       expect(summary?.speedTierPopulation).toEqual({});
       expect(summary?.uploadSpeedTierPopulation).toEqual({});
+      expect(summary?.technologyPopulation).toEqual([]);
+    });
+
+    it('extracts per-technology population aligned 1:1 with techCodes, excluding rollups and keeping all-zero rows (#79)', async () => {
+      vi.stubGlobal(
+        'fetch',
+        providerFetch({
+          nameRows: [
+            { hoconum: '130258', holdingcompanyname: 'Frontier Communications Corporation' },
+          ],
+          summaryRows: [
+            { tech: 'all', d_1: '35450706', d_4: '23703404', d_8: '11527428', u_3: '19546013' },
+            { tech: 'adsl', d_1: '34762891', d_4: '13234435', u_3: '8354340' },
+            { tech: 'other', d_1: '500', u_1: '500' },
+            { tech: '50', d_1: '11610065', d_4: '11608923', d_8: '11527428', u_3: '11610065' },
+            { tech: '12', d_1: '17164803', d_4: '13234435', d_8: '0', u_3: '8354340' },
+            { tech: '70', d_1: '917047', d_4: '673978', d_8: '0', u_3: '673978' },
+            { tech: '43', d_1: '0', d_2: '0', u_1: '0' },
+          ],
+        }),
+      );
+
+      const summary = await makeService().getProviderSummary('130258', createMockContext());
+      expect(summary?.techCodes).toEqual(['12', '43', '50', '70']);
+      expect(summary?.technologyPopulation.map((entry) => entry.techCode)).toEqual([
+        '12',
+        '43',
+        '50',
+        '70',
+      ]);
+      expect(summary?.technologyPopulation.find((entry) => entry.techCode === '50')).toEqual({
+        techCode: '50',
+        speedTierPopulation: { d_1: 11610065, d_4: 11608923, d_8: 11527428 },
+        uploadSpeedTierPopulation: { u_3: 11610065 },
+      });
+      expect(summary?.technologyPopulation.find((entry) => entry.techCode === '43')).toEqual({
+        techCode: '43',
+        speedTierPopulation: { d_1: 0, d_2: 0 },
+        uploadSpeedTierPopulation: { u_1: 0 },
+      });
+    });
+
+    it('validates download tiers strictly as digits without fabricating zeros for omitted or malformed values (#79)', async () => {
+      vi.stubGlobal(
+        'fetch',
+        providerFetch({
+          nameRows: [NAME_ROW],
+          summaryRows: [
+            { tech: 'all', d_1: '100', d_2: 'bad', d_4: '50px', d_5: '75' },
+            { tech: '50', d_1: '60', d_3: 'not-a-num' },
+          ],
+        }),
+      );
+      const summary = await makeService().getProviderSummary('130317', createMockContext());
+      expect(summary?.speedTierPopulation).toEqual({ d_1: 100, d_5: 75 });
+      expect(summary?.technologyPopulation).toEqual([
+        {
+          techCode: '50',
+          speedTierPopulation: { d_1: 60 },
+          uploadSpeedTierPopulation: {},
+        },
+      ]);
+    });
+
+    it('routes earlier asOfDate filings to period-matched tables and bypasses the June 2021 mirror (#74)', async () => {
+      const mirrorSummary = vi.fn(() =>
+        Promise.resolve({
+          holdingCompanyName: 'Mirror Name',
+          summaryRows: COMCAST_SUMMARY_ROWS,
+        }),
+      );
+      const mirror = { providerSummary: mirrorSummary } as unknown as Form477Mirror;
+
+      for (const date of Object.keys(PROVIDER_TABLE_BY_DATE) as AreaFilingDate[]) {
+        if (date === '2021-06-30') continue;
+        const depId = DEPLOYMENT_TABLE_BY_DATE[date];
+        const provId = PROVIDER_TABLE_BY_DATE[date];
+        const fetchMock = vi.fn((url: string) => {
+          const rows = url.includes(provId)
+            ? [{ tech: 'all', d_1: '42', u_1: '42' }]
+            : [{ hoconum: '130258', holdingcompanyname: `Carrier ${date}` }];
+          return Promise.resolve(jsonResponse(JSON.stringify(rows)));
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const summary = await makeService(mirror).getProviderSummary(
+          '130258',
+          createMockContext(),
+          date,
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const paths = fetchMock.mock.calls.map(([url]) => new URL(url as string).pathname).sort();
+        expect(paths).toEqual([`/resource/${depId}.json`, `/resource/${provId}.json`].sort());
+        expect(summary?.holdingCompanyName).toBe(`Carrier ${date}`);
+        expect(summary?.speedTierPopulation).toEqual({ d_1: 42 });
+      }
+      expect(mirrorSummary).not.toHaveBeenCalled();
     });
 
     it('applies the same roll-up split to mirror-served rows', async () => {
@@ -1387,6 +1928,27 @@ describe('OpenDataService', () => {
       expect(fetchMock).not.toHaveBeenCalled();
       expect(summary?.techCodes).toEqual(['40', '42', '43', '50', '70']);
       expect(summary?.speedTierPopulation.d_1).toBe(120819661);
+      expect(summary?.technologyPopulation.map((entry) => entry.techCode)).toEqual([
+        '40',
+        '42',
+        '43',
+        '50',
+        '70',
+      ]);
+      expect(summary?.technologyPopulation.find((entry) => entry.techCode === '50')).toEqual({
+        techCode: '50',
+        speedTierPopulation: {
+          d_1: 4588764,
+          d_2: 4588764,
+          d_3: 4588764,
+          d_4: 4588764,
+          d_5: 4588764,
+          d_6: 4566175,
+          d_7: 4565678,
+          d_8: 4565678,
+        },
+        uploadSpeedTierPopulation: {},
+      });
     });
   });
 

@@ -614,6 +614,255 @@ describe('deployment routing', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(records).toHaveLength(0);
   });
+
+  it('falls back to live for a partially covered multi-state batch and serves locally once all states are covered', async () => {
+    const service = makeService(mirror);
+    const blocks = ['110010001011000', '560010001011000'];
+    fetchMock.mockResolvedValueOnce(
+      liveJson([
+        {
+          blockcode: '560010001011000',
+          provider_id: '80002',
+          providername: 'Wyoming ISP',
+          holdingcompanyname: 'Wyoming Holdings',
+          hoconum: '999999',
+          stateabbr: 'WY',
+          techcode: '70',
+          maxaddown: '25',
+          maxadup: '3',
+          consumer: '1',
+          business: '0',
+        },
+      ]),
+    );
+    const liveRecords = await service.getDeploymentByBlock(blocks, {}, ctx);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('$where')).toBe(
+      "blockcode in ('110010001011000','560010001011000')",
+    );
+    expect(liveRecords).toHaveLength(1);
+
+    await markCovered(mirror.stores.deployment, stateScope('56'));
+    fetchMock.mockClear();
+    const filedBlocks = new Set<string>();
+    const mirrored = await service.getDeploymentByBlock(
+      ['560010001011000', '110010001011000'],
+      { filedBlocks },
+      ctx,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect([...filedBlocks].sort()).toEqual(['110010001011000', '560010001011000']);
+    // Respects requested block order (56 before 11), then hoconum ascending
+    expect(mirrored.map((r) => [r.blockFips, r.hoconum])).toEqual([
+      ['560010001011000', '999999'],
+      ['110010001011000', '130235'],
+      ['110010001011000', '131425'],
+    ]);
+  });
+
+  it('runs fillLegacyDeploymentIdentity only on post-filter surviving mirrored rows', async () => {
+    const blockcode = '110010001011009';
+    await mirror.stores.deployment.applyBatch(
+      [
+        {
+          sid: 'legacy-fiber',
+          blockcode,
+          provider_id: '76499',
+          providername: 'Fiber Co',
+          holdingcompanyname: 'Fiber Holdings',
+          hoconum: '130100',
+          stateabbr: 'DC',
+          techcode: '50',
+          maxaddown: 1000,
+          maxadup: 1000,
+          consumer: '1',
+          business: '1',
+        },
+        {
+          sid: 'legacy-sat',
+          blockcode,
+          provider_id: '76500',
+          providername: 'Sat Co',
+          holdingcompanyname: 'Sat Holdings',
+          hoconum: '130200',
+          stateabbr: 'DC',
+          techcode: '60',
+          maxaddown: 25,
+          maxadup: 3,
+          consumer: '1',
+          business: '0',
+        },
+      ],
+      [],
+    );
+
+    // Filter excludes every row: backfill must NOT run, filedBlocks still records the block
+    const emptyFiled = new Set<string>();
+    const emptyCtx = createMockContext();
+    const none = await makeService(mirror).getDeploymentByBlock(
+      blockcode,
+      { techCodes: ['90'], filedBlocks: emptyFiled },
+      emptyCtx,
+    );
+    expect(none).toEqual([]);
+    expect(emptyFiled.has(blockcode)).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getEnrichment(emptyCtx).notice).toBeUndefined();
+
+    // Filter keeps only legacy-fiber: backfill must query ONLY legacy-fiber, never legacy-sat
+    fetchMock.mockResolvedValueOnce(
+      liveJson([{ sid: 'legacy-fiber', frn: '0009998887', dbaname: 'Fiber DBA' }]),
+    );
+    const partialFiled = new Set<string>();
+    const fiber = await makeService(mirror).getDeploymentByBlock(
+      blockcode,
+      { techCodes: ['50'], filedBlocks: partialFiled },
+      createMockContext(),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('$where')).toBe(
+      ":id in ('legacy-fiber')",
+    );
+    expect(partialFiled.has(blockcode)).toBe(true);
+    expect(fiber).toMatchObject([{ techCode: '50', frn: '0009998887', dbaName: 'Fiber DBA' }]);
+    expect(await mirror.stores.deployment.getByIds(['legacy-fiber', 'legacy-sat'])).toMatchObject([
+      { sid: 'legacy-fiber', identity_resolved: 1 },
+      { sid: 'legacy-sat', identity_resolved: null },
+    ]);
+  });
+
+  it('matches live and mirror outputs identically including duplicate-key dbaName sorting', async () => {
+    const dcDupBlock = '110010010012023';
+    const rawLiveFixture = [
+      {
+        blockcode: dcDupBlock,
+        provider_id: '78364',
+        frn: '0003721396',
+        providername: 'US LEC LLC',
+        dbaname: 'US LEC of Virginia, LLC',
+        holdingcompanyname: 'Windstream Holdings, Inc.',
+        hoconum: '131413',
+        stateabbr: 'DC',
+        techcode: '11',
+        consumer: '0',
+        maxaddown: '0',
+        maxadup: '0',
+        business: '1',
+      },
+      {
+        blockcode: dcDupBlock,
+        provider_id: '78364',
+        frn: '0003721396',
+        providername: 'US LEC LLC',
+        dbaname: 'PAETEC Business Services',
+        holdingcompanyname: 'Windstream Holdings, Inc.',
+        hoconum: '131413',
+        stateabbr: 'DC',
+        techcode: '11',
+        consumer: '0',
+        maxaddown: '0',
+        maxadup: '0',
+        business: '1',
+      },
+      {
+        blockcode: '110010001011000',
+        provider_id: '80001',
+        providername: 'Verizon DC',
+        holdingcompanyname: 'Verizon Communications Inc.',
+        hoconum: '131425',
+        stateabbr: 'DC',
+        techcode: '50',
+        maxaddown: '1000',
+        maxadup: '1000',
+        consumer: '1',
+        business: '1',
+      },
+      {
+        blockcode: '110010001011000',
+        provider_id: '80000',
+        frn: '0001857952',
+        dbaname: 'Comcast DC',
+        providername: 'Comcast of DC',
+        holdingcompanyname: 'Comcast Corporation',
+        hoconum: '130235',
+        stateabbr: 'DC',
+        techcode: '43',
+        maxaddown: '987',
+        maxadup: '35',
+        consumer: '1',
+        business: '0',
+      },
+    ];
+
+    // Insert the DC duplicate-key rows into the mirror in opposite order
+    await mirror.stores.deployment.applyBatch(
+      [
+        {
+          sid: 'dc-dup-1',
+          blockcode: dcDupBlock,
+          provider_id: '78364',
+          frn: '0003721396',
+          providername: 'US LEC LLC',
+          dbaname: 'US LEC of Virginia, LLC',
+          holdingcompanyname: 'Windstream Holdings, Inc.',
+          hoconum: '131413',
+          stateabbr: 'DC',
+          techcode: '11',
+          consumer: '0',
+          maxaddown: 0,
+          maxadup: 0,
+          business: '1',
+          identity_resolved: 1,
+        },
+        {
+          sid: 'dc-dup-2',
+          blockcode: dcDupBlock,
+          provider_id: '78364',
+          frn: '0003721396',
+          providername: 'US LEC LLC',
+          dbaname: 'PAETEC Business Services',
+          holdingcompanyname: 'Windstream Holdings, Inc.',
+          hoconum: '131413',
+          stateabbr: 'DC',
+          techcode: '11',
+          consumer: '0',
+          maxaddown: 0,
+          maxadup: 0,
+          business: '1',
+          identity_resolved: 1,
+        },
+      ],
+      [],
+    );
+
+    const blocks = [dcDupBlock, '110010001011000', '110019999999999'];
+    const mirrorService = makeService(mirror);
+    const liveService = makeService(undefined);
+
+    for (const filter of [
+      {},
+      { techCodes: ['11', '50'] },
+      { minSpeedDown: 990 },
+      { consumer: false },
+      { consumer: true },
+    ]) {
+      fetchMock.mockResolvedValueOnce(liveJson(rawLiveFixture));
+      const liveFiled = new Set<string>();
+      const mirrorFiled = new Set<string>();
+      const liveRes = await liveService.getDeploymentByBlock(
+        blocks,
+        { ...filter, filedBlocks: liveFiled },
+        ctx,
+      );
+      const mirrorRes = await mirrorService.getDeploymentByBlock(
+        blocks,
+        { ...filter, filedBlocks: mirrorFiled },
+        ctx,
+      );
+      expect(mirrorRes).toEqual(liveRes);
+      expect([...mirrorFiled].sort()).toEqual([...liveFiled].sort());
+    }
+  });
 });
 
 describe('area routing', () => {
@@ -793,6 +1042,282 @@ describe('area routing', () => {
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('serves tribal areaStatsByType under full coverage (characterization for #81)', async () => {
+    await mirror.stores.area.applyBatch(
+      [
+        {
+          sid: 'tribal-navajo-rn',
+          type: 'tribal',
+          id: '2430R',
+          tech: 'acfow',
+          speed: '25',
+          urban_rural: 'R',
+          tribal_non: 'N',
+          has_0: '259',
+          has_1: '67',
+          has_2: '0',
+          has_3more: '0',
+        },
+        {
+          sid: 'tribal-navajo-rt',
+          type: 'tribal',
+          id: '2430R',
+          tech: 'acfow',
+          speed: '25',
+          urban_rural: 'R',
+          tribal_non: 'T',
+          has_0: '94627',
+          has_1: '38085',
+          has_2: '0',
+          has_3more: '0',
+        },
+      ],
+      [],
+    );
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+
+    const service = makeService(mirror);
+    const result = await service.getAreaStatsByType(
+      { geographyType: 'tribal', techFilter: 'acfow', speedDown: '25', urbanRuralFilter: 'R' },
+      ctx,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.stats).toEqual([
+      {
+        id: '2430R',
+        noCoverage: 94886,
+        oneProvider: 38152,
+        twoProviders: 0,
+        threeOrMore: 0,
+        total: 133038,
+      },
+    ]);
+  });
+
+  it('pushes tribalFilter into mirror areaStatsByType (#80)', async () => {
+    await mirror.stores.area.applyBatch(
+      [
+        {
+          sid: 'apache-rt',
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          speed: '25',
+          urban_rural: 'R',
+          tribal_non: 'T',
+          has_0: '29833',
+          has_1: '15270',
+          has_2: '0',
+          has_3more: '0',
+        },
+        {
+          sid: 'apache-rn',
+          type: 'county',
+          id: '04001',
+          tech: 'acfow',
+          speed: '25',
+          urban_rural: 'R',
+          tribal_non: 'N',
+          has_0: '7385',
+          has_1: '2091',
+          has_2: '45',
+          has_3more: '0',
+        },
+      ],
+      [],
+    );
+    await markCovered(mirror.stores.deployment, stateScope('04'));
+
+    const service = makeService(mirror);
+    const result = await service.getAreaStatsByType(
+      {
+        geographyType: 'county',
+        techFilter: 'acfow',
+        speedDown: '25',
+        urbanRuralFilter: 'all',
+        tribalFilter: 'T',
+        stateFipsPrefix: '04',
+      },
+      ctx,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.stats).toEqual([
+      {
+        id: '04001',
+        noCoverage: 29833,
+        oneProvider: 15270,
+        twoProviders: 0,
+        threeOrMore: 0,
+        total: 45103,
+      },
+    ]);
+  });
+
+  it('matches live and mirror results for getAreaStatsBatch segment filtering and empty-segment IDs (#80)', async () => {
+    const rows = [
+      {
+        sid: 'az-04001-rn',
+        type: 'county',
+        id: '04001',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'R',
+        tribal_non: 'N',
+        has_0: '7385',
+        has_1: '2091',
+        has_2: '45',
+        has_3more: '0',
+      },
+      {
+        sid: 'az-04001-rt',
+        type: 'county',
+        id: '04001',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'R',
+        tribal_non: 'T',
+        has_0: '29833',
+        has_1: '15270',
+        has_2: '0',
+        has_3more: '0',
+      },
+      {
+        sid: 'az-04001-un',
+        type: 'county',
+        id: '04001',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'U',
+        tribal_non: 'N',
+        has_0: '7040',
+        has_1: '1299',
+        has_2: '9',
+        has_3more: '0',
+      },
+      {
+        sid: 'az-04001-ut',
+        type: 'county',
+        id: '04001',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'U',
+        tribal_non: 'T',
+        has_0: '2264',
+        has_1: '6639',
+        has_2: '0',
+        has_3more: '0',
+      },
+      {
+        sid: 'az-04003-rn',
+        type: 'county',
+        id: '04003',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'R',
+        tribal_non: 'N',
+        has_0: '1200',
+        has_1: '3400',
+        has_2: '500',
+        has_3more: '100',
+      },
+    ];
+    await mirror.stores.area.applyBatch(rows, []);
+    await markCovered(mirror.stores.deployment, stateScope('04'));
+
+    const query = {
+      geographyType: 'county',
+      geographyIds: ['04001', '04003', '04999'],
+      techFilter: 'acfow',
+      speedDown: '25',
+      tribalFilter: 'T' as const,
+    };
+
+    const mirrorResult = await makeService(mirror).getAreaStatsBatch(query, ctx);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(liveJson(rows));
+    const liveResult = await makeService(undefined).getAreaStatsBatch(query, ctx);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(mirrorResult).toEqual(liveResult);
+    expect(mirrorResult).toEqual([
+      {
+        id: '04001',
+        type: 'county',
+        tech: 'acfow',
+        speed: '25',
+        noCoverage: 32097,
+        oneProvider: 21909,
+        twoProviders: 0,
+        threeOrMore: 0,
+        total: 54006,
+      },
+      {
+        id: '04003',
+        type: 'county',
+        tech: 'acfow',
+        speed: '25',
+        noCoverage: 0,
+        oneProvider: 0,
+        twoProviders: 0,
+        threeOrMore: 0,
+        total: 0,
+      },
+    ]);
+  });
+
+  it('requires full coverage for tribal areaStatsByType and matches live results once full (#81)', async () => {
+    const tribalRows = [
+      {
+        sid: 'tr-2430R-rt',
+        type: 'tribal',
+        id: '2430R',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'R',
+        tribal_non: 'T',
+        has_0: '94627',
+        has_1: '38085',
+        has_2: '0',
+        has_3more: '0',
+      },
+      {
+        sid: 'tr-2430R-ut',
+        type: 'tribal',
+        id: '2430R',
+        tech: 'acfow',
+        speed: '25',
+        urban_rural: 'U',
+        tribal_non: 'T',
+        has_0: '6356',
+        has_1: '17754',
+        has_2: '2494',
+        has_3more: '0',
+      },
+    ];
+    await mirror.stores.area.applyBatch(tribalRows, []);
+
+    const query = {
+      geographyType: 'tribal',
+      techFilter: 'acfow',
+      speedDown: '25',
+      urbanRuralFilter: 'all' as const,
+      tribalFilter: 'T' as const,
+    };
+
+    // Partial coverage declines and falls back to live
+    fetchMock.mockResolvedValueOnce(liveJson(tribalRows));
+    const liveResult = await makeService(mirror).getAreaStatsByType(query, ctx);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Full coverage serves from mirror with identical output
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    fetchMock.mockClear();
+    const mirrorResult = await makeService(mirror).getAreaStatsByType(query, ctx);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mirrorResult).toEqual(liveResult);
+  });
 });
 
 describe('provider aggregations (full-corpus gate)', () => {
@@ -890,6 +1415,108 @@ describe('provider aggregations (full-corpus gate)', () => {
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('folds accents, curly quotes, dashes, and whitespace on both providerDim and county mirror searches', async () => {
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    await mirror.stores.deployment.applyBatch(
+      [
+        {
+          sid: 'fold-dep-1',
+          blockcode: '110010001011000',
+          provider_id: '91001',
+          providername: 'América Móvil',
+          holdingcompanyname: 'América Móvil',
+          hoconum: '170001',
+          stateabbr: 'DC',
+          techcode: '50',
+          maxaddown: 100,
+          maxadup: 100,
+          consumer: '1',
+          business: '0',
+          identity_resolved: 1,
+        },
+        {
+          sid: 'fold-dep-2',
+          blockcode: '110010001011000',
+          provider_id: '91002',
+          providername: "Burke's Garden Telephone Co., Inc.",
+          holdingcompanyname: "Burke's Garden Telephone Co., Inc.",
+          hoconum: '130178',
+          stateabbr: 'DC',
+          techcode: '50',
+          maxaddown: 100,
+          maxadup: 100,
+          consumer: '1',
+          business: '0',
+          identity_resolved: 1,
+        },
+        {
+          sid: 'fold-dep-3',
+          blockcode: '110010001011000',
+          provider_id: '91003',
+          providername: 'Winston-Salem Fiber',
+          holdingcompanyname: 'Winston-Salem Fiber',
+          hoconum: '910003',
+          stateabbr: 'DC',
+          techcode: '50',
+          maxaddown: 100,
+          maxadup: 100,
+          consumer: '1',
+          business: '0',
+          identity_resolved: 1,
+        },
+      ],
+      [],
+    );
+    await mirror.stores.providerDim.applyBatch(
+      [
+        {
+          combo: '170001|DC|50',
+          hoconum: '170001',
+          holdingcompanyname: 'América Móvil',
+          stateabbr: 'DC',
+          techcode: '50',
+        },
+        {
+          combo: '130178|DC|50',
+          hoconum: '130178',
+          holdingcompanyname: "Burke's Garden Telephone Co., Inc.",
+          stateabbr: 'DC',
+          techcode: '50',
+        },
+        {
+          combo: '910003|DC|50',
+          hoconum: '910003',
+          holdingcompanyname: 'Winston-Salem Fiber',
+          stateabbr: 'DC',
+          techcode: '50',
+        },
+      ],
+      [],
+    );
+    const service = makeService(mirror);
+    const cases = [
+      ['America Movil', '170001', 'América Móvil'],
+      ['América Móvil', '170001', 'América Móvil'],
+      ['Burke\u2019s Garden', '130178', "Burke's Garden Telephone Co., Inc."],
+      ["Burke's  Garden", '130178', "Burke's Garden Telephone Co., Inc."],
+      ['Winston\u2013Salem', '910003', 'Winston-Salem Fiber'],
+    ] as const;
+    for (const [nameSearch, hoconum, filedName] of cases) {
+      const dimResult = await service.searchProviders({ nameSearch }, ctx);
+      expect(dimResult.providers.map((p) => [p.hoconum, p.holdingCompanyName])).toEqual([
+        [hoconum, filedName],
+      ]);
+      const countyResult = await service.searchProviders({ nameSearch, countyFips: '11001' }, ctx);
+      expect(countyResult.providers.map((p) => [p.hoconum, p.holdingCompanyName])).toEqual([
+        [hoconum, filedName],
+      ]);
+    }
+    // Preserves outer space around text (not trimmed): " Comcast" does not match "Comcast Corporation"
+    const padded = await service.searchProviders({ nameSearch: ' Comcast' }, ctx);
+    expect(padded.providers).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it('serves searchProviders live under partial coverage', async () => {
     const service = makeService(mirror);
     fetchMock.mockResolvedValueOnce(liveJson([]));
@@ -970,6 +1597,163 @@ describe('provider aggregations (full-corpus gate)', () => {
         d_8: 40,
       },
       uploadSpeedTierPopulation: { u_4: 100, u_5: 10 },
+      technologyPopulation: [
+        {
+          techCode: '43',
+          speedTierPopulation: {
+            d_1: 80,
+            d_2: 80,
+            d_3: 70,
+            d_4: 60,
+            d_5: 50,
+            d_6: 40,
+            d_7: 30,
+            d_8: 20,
+          },
+          uploadSpeedTierPopulation: {},
+        },
+        {
+          techCode: '50',
+          speedTierPopulation: {
+            d_1: 20,
+            d_2: 20,
+            d_3: 20,
+            d_4: 20,
+            d_5: 20,
+            d_6: 20,
+            d_7: 20,
+            d_8: 20,
+          },
+          uploadSpeedTierPopulation: {},
+        },
+      ],
+    });
+  });
+
+  it('matches live and mirror getProviderSummary output for per-technology download and upload tiers (#79)', async () => {
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    const frontierRows = [
+      {
+        sid: 'f-all',
+        hoconum: '130258',
+        tech: 'all',
+        d_1: '35450706',
+        d_4: '23703404',
+        d_8: '11527428',
+        u_1: '35037567',
+        u_3: '19546013',
+      },
+      {
+        sid: 'f-adsl',
+        hoconum: '130258',
+        tech: 'adsl',
+        d_1: '34762891',
+        d_4: '13234435',
+        u_3: '8354340',
+      },
+      {
+        sid: 'f-12',
+        hoconum: '130258',
+        tech: '12',
+        d_1: '17164803',
+        d_4: '13234435',
+        d_8: '0',
+        u_3: '8354340',
+      },
+      {
+        sid: 'f-50',
+        hoconum: '130258',
+        tech: '50',
+        d_1: '11610065',
+        d_4: '11608923',
+        d_8: '11527428',
+        u_3: '11610065',
+      },
+      {
+        sid: 'f-70',
+        hoconum: '130258',
+        tech: '70',
+        d_1: '917047',
+        d_4: '673978',
+        d_8: '0',
+        u_3: '673978',
+      },
+    ];
+    await mirror.stores.providerDim.applyBatch(
+      [
+        {
+          combo: '130258|CA|50',
+          hoconum: '130258',
+          holdingcompanyname: 'Frontier Communications Corporation',
+          stateabbr: 'CA',
+          techcode: '50',
+        },
+      ],
+      [],
+    );
+    await mirror.stores.providerSummary.applyBatch(frontierRows, []);
+
+    const mirrored = await makeService(mirror).getProviderSummary('130258', ctx);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockImplementation((url: string) => {
+      if (new URL(url).pathname === '/resource/jdr4-3q4p.json') {
+        return Promise.resolve(
+          liveJson([
+            { hoconum: '130258', holdingcompanyname: 'Frontier Communications Corporation' },
+          ]),
+        );
+      }
+      return Promise.resolve(liveJson(frontierRows));
+    });
+    const live = await makeService(undefined).getProviderSummary('130258', ctx);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mirrored).toEqual(live);
+  });
+
+  it('uses the mirror for 2021-06-30 and bypasses it for earlier getProviderSummary filings (#74)', async () => {
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    const service = makeService(mirror);
+
+    await expect(service.getProviderSummary('130235', ctx, '2021-06-30')).resolves.toMatchObject({
+      holdingCompanyName: 'Comcast Corporation',
+      techCodes: ['43', '50'],
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockImplementation((url: string) => {
+      const path = new URL(url).pathname;
+      if (path === '/resource/9r8r-g7ut.json') {
+        return Promise.resolve(
+          liveJson([{ hoconum: '250078', holdingcompanyname: 'Trinity Cable LLC' }]),
+        );
+      }
+      if (path === '/resource/sh3h-3cea.json') {
+        return Promise.resolve(
+          liveJson([
+            { hoconum: '250078', tech: 'all', d_1: '5000', u_1: '5000' },
+            { hoconum: '250078', tech: '42', d_1: '5000', u_1: '5000' },
+          ]),
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const historical = await service.getProviderSummary('250078', ctx, '2017-06-30');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(historical).toEqual({
+      hoconum: '250078',
+      holdingCompanyName: 'Trinity Cable LLC',
+      techCodes: ['42'],
+      speedTierPopulation: { d_1: 5000 },
+      uploadSpeedTierPopulation: { u_1: 5000 },
+      technologyPopulation: [
+        {
+          techCode: '42',
+          speedTierPopulation: { d_1: 5000 },
+          uploadSpeedTierPopulation: { u_1: 5000 },
+        },
+      ],
     });
   });
 
@@ -1093,7 +1877,7 @@ describe('store query ceilings', () => {
 
   it('keeps every read path on the facade inside its store ceiling', async () => {
     await markCovered(mirror.stores.deployment, FULL_SCOPE);
-    await expect(mirror.deploymentByBlock('110010001011000', {})).resolves.toHaveLength(2);
+    await expect(mirror.deploymentByBlock('110010001011000')).resolves.toHaveLength(2);
     await expect(
       mirror.areaSegments({
         geographyType: 'county',

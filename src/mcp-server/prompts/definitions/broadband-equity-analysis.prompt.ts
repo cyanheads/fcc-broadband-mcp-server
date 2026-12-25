@@ -30,12 +30,12 @@ Use fcc_find_underserved to rank areas by unserved population.`,
       rural: `Focus on rural vs. urban broadband disparities using the urban_rural_filter parameter.
 Compare rural unserved percentages against national and state averages.
 Use fcc_get_coverage_summary with urban_rural_filter="R" for each geography of interest.`,
-      tribal: `Focus on tribal land connectivity using the tribal_filter="T" parameter.
-Compare tribal vs. non-tribal coverage rates at the same geography level.
+      tribal: `Focus on tribal land connectivity using tribal_filter="T" (supported across fcc_get_coverage_summary, fcc_find_underserved, and fcc_compare_areas) or geography_type="tribal" (nationwide in fcc_find_underserved, or by GEOID in fcc_get_coverage_summary and fcc_compare_areas).
+Compare tribal ("T") vs. non-tribal ("N") coverage rates at the same geography level.
 Note that tribal areas often show the highest unserved rates in FCC data.`,
       all: `Conduct a comprehensive analysis covering:
-1. Urban vs. rural disparities (urban_rural_filter)
-2. Tribal land connectivity gaps (tribal_filter="T")
+1. Urban vs. rural disparities (urban_rural_filter across fcc_get_coverage_summary, fcc_find_underserved, and fcc_compare_areas)
+2. Tribal land connectivity gaps (tribal_filter="T" across all three area tools, or geography_type="tribal")
 3. Speed tier analysis (compare 25/3 Mbps vs. 100/10 Mbps thresholds)
 4. Competitive access (percentage with 2+ providers)`,
     };
@@ -82,7 +82,7 @@ For rural and underserved areas:
 - Report the filing date for each result. In comparisons spanning December 2020, the population baseline can change. A difference in unserved counts alone cannot establish how many residents gained service.
 
 ### Data limitations to acknowledge
-- Block offerings and provider profiles describe the network as of June 2021. Keep that date visible when comparing them with an earlier Area Table.
+- Block offerings (fcc_search_availability) and provider search (fcc_search_providers) describe the network as of June 2021, while fcc_get_provider accepts as_of_date across the ten Form 477 filings (December 2016–June 2021). Keep those dates visible when comparing across filings.
 - Census block-level reporting means some addresses within a "covered" block may lack service
 - BDC data (2022+) is available via bulk download only — not queryable row-by-row via this server
 

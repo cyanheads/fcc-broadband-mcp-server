@@ -62,6 +62,7 @@ describe('searchAvailabilityTool', () => {
     mockGetDeploymentByBlock.mockResolvedValue([
       {
         ...MOCK_PROVIDER,
+        blockFips: '530330081002024',
         providerId: '75890',
         consumer: false,
         business: true,
@@ -70,6 +71,7 @@ describe('searchAvailabilityTool', () => {
       },
       {
         ...MOCK_PROVIDER,
+        blockFips: '530330081002024',
         providerId: '75896',
         business: true,
         maxDownloadMbps: 940,
@@ -81,9 +83,23 @@ describe('searchAvailabilityTool', () => {
       consumer: false,
     });
     expect(result.structuredContent).toMatchObject({
+      blockFips: '530330081002024',
+      blocks: [{ blockFips: '530330081002024', totalProviders: 1, hasFiling: true }],
       providers: [
-        { providerId: '75890', speedBasis: 'not_reported', maxDownloadMbps: 0, maxUploadMbps: 0 },
-        { providerId: '75896', speedBasis: 'consumer', maxDownloadMbps: 940, maxUploadMbps: 940 },
+        {
+          blockFips: '530330081002024',
+          providerId: '75890',
+          speedBasis: 'not_reported',
+          maxDownloadMbps: 0,
+          maxUploadMbps: 0,
+        },
+        {
+          blockFips: '530330081002024',
+          providerId: '75896',
+          speedBasis: 'consumer',
+          maxDownloadMbps: 940,
+          maxUploadMbps: 940,
+        },
       ],
     });
     const text = JSON.stringify(result.content);
@@ -92,21 +108,31 @@ describe('searchAvailabilityTool', () => {
   });
 
   it.each([
-    ['130152', 'Different filed name', 1],
-    ['130079', 'Comcast', 2],
+    [
+      '130152',
+      'Different filed name',
+      1,
+      [{ hoconum: '130152' }, { hoconum: '130152', holdingCompanyName: 'Different filed name' }],
+    ],
+    [
+      '130079',
+      'Comcast',
+      2,
+      [{ hoconum: '130079', holdingCompanyName: 'Comcast' }, { hoconum: '130152' }],
+    ],
   ])(
-    'counts company %s filed as %s by its number',
-    async (hoconum, holdingCompanyName, expected) => {
-      mockGetDeploymentByBlock.mockResolvedValue([
-        MOCK_PROVIDER,
-        { ...MOCK_PROVIDER, hoconum, holdingCompanyName },
-      ]);
+    'counts company %s filed as %s by its number in deterministic hoconum order',
+    async (hoconum, holdingCompanyName, expected, expectedProviders) => {
+      const base = { ...MOCK_PROVIDER, blockFips: '530330081002024' };
+      mockGetDeploymentByBlock.mockResolvedValue([base, { ...base, hoconum, holdingCompanyName }]);
       const result = await runToolContract(searchAvailabilityTool, {
         block_fips: '530330081002024',
       });
       expect(result.structuredContent).toMatchObject({
+        blockFips: '530330081002024',
+        blocks: [{ blockFips: '530330081002024', totalProviders: expected, hasFiling: true }],
         totalProviders: expected,
-        providers: [{ hoconum: '130152' }, { hoconum, holdingCompanyName }],
+        providers: expectedProviders,
       });
       expect(JSON.stringify(result.content)).toContain(`Distinct Providers:** ${expected}`);
     },
@@ -251,6 +277,7 @@ describe('searchAvailabilityTool', () => {
   it('formats output with hoconum, provider name, speed, and techLabel', () => {
     const output = {
       blockFips: '530330081021016',
+      blocks: [{ blockFips: '530330081021016', totalProviders: 1, hasFiling: true }],
       providers: [
         {
           ...MOCK_PROVIDER,
@@ -264,6 +291,7 @@ describe('searchAvailabilityTool', () => {
     const blocks = searchAvailabilityTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('530330081021016');
+    expect(text).toContain('hasFiling: true');
     expect(text).toContain('130152');
     expect(text).toContain('Comcast');
     expect(text).toContain('1200');
@@ -296,7 +324,9 @@ describe('searchAvailabilityTool', () => {
       ['70', 'Fixed wireless'],
       ['90', 'Electric power line'],
     ])('labels technology code %s as "%s"', async (techCode, expected) => {
-      mockGetDeploymentByBlock.mockResolvedValue([{ ...MOCK_PROVIDER, techCode }]);
+      mockGetDeploymentByBlock.mockResolvedValue([
+        { ...MOCK_PROVIDER, blockFips: '530330081002024', techCode },
+      ]);
       const ctx = createMockContext({ errors: searchAvailabilityTool.errors });
       const input = searchAvailabilityTool.input.parse({ block_fips: '530330081002024' });
       const result = await searchAvailabilityTool.handler(input, ctx);
@@ -325,7 +355,9 @@ describe('searchAvailabilityTool', () => {
     });
 
     it('passes a previously-rejected code through to the service filter', async () => {
-      mockGetDeploymentByBlock.mockResolvedValue([{ ...MOCK_PROVIDER, techCode: '30' }]);
+      mockGetDeploymentByBlock.mockResolvedValue([
+        { ...MOCK_PROVIDER, blockFips: '530330081002024', techCode: '30' },
+      ]);
       const ctx = createMockContext({ errors: searchAvailabilityTool.errors });
       const input = searchAvailabilityTool.input.parse({
         block_fips: '530330081002024',
@@ -341,7 +373,9 @@ describe('searchAvailabilityTool', () => {
     });
 
     it('falls back to a generic label for a code the dataset has not documented', async () => {
-      mockGetDeploymentByBlock.mockResolvedValue([{ ...MOCK_PROVIDER, techCode: '99' }]);
+      mockGetDeploymentByBlock.mockResolvedValue([
+        { ...MOCK_PROVIDER, blockFips: '530330081002024', techCode: '99' },
+      ]);
       const ctx = createMockContext({ errors: searchAvailabilityTool.errors });
       const input = searchAvailabilityTool.input.parse({ block_fips: '530330081002024' });
       const result = await searchAvailabilityTool.handler(input, ctx);
@@ -352,6 +386,7 @@ describe('searchAvailabilityTool', () => {
   it('formats empty provider list gracefully', () => {
     const output = {
       blockFips: '530330081021016',
+      blocks: [{ blockFips: '530330081021016', totalProviders: 0, hasFiling: true }],
       providers: [],
       totalProviders: 0,
       dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
@@ -360,5 +395,331 @@ describe('searchAvailabilityTool', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('530330081021016');
     expect(text).toContain('0');
+  });
+
+  describe('input validation and argument repair (characterization)', () => {
+    it.each(['', '12345', '53033008100202a', '5303300810020240'])(
+      'rejects malformed single block_fips %j with InvalidParams (-32602)',
+      async (badBlock) => {
+        const result = await runToolContract(searchAvailabilityTool, { block_fips: badBlock });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+        expect(mockGetDeploymentByBlock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('repairs a 15-digit integer block_fips to a string through parseToolArguments', async () => {
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: 530330081021016 as unknown as string,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        blockFips: '530330081021016',
+        totalProviders: 1,
+      });
+    });
+  });
+
+  describe('multi-block availability lookup (#83)', () => {
+    it.each([
+      ['empty array', []],
+      ['array with empty string', ['']],
+      ['array with malformed entry', ['530330081021016', 'bad']],
+      ['array with 16-digit entry', ['5303300810210160']],
+    ])('rejects %s with InvalidParams (-32602)', async (_label, badInput) => {
+      const result = await runToolContract(searchAvailabilityTool, { block_fips: badInput });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockGetDeploymentByBlock).not.toHaveBeenCalled();
+    });
+
+    it('repairs JSON-stringified arrays and integer elements through parseToolArguments', async () => {
+      const b1 = '530330081021016';
+      const b2 = '120950170151015';
+      mockGetDeploymentByBlock.mockResolvedValue([
+        { ...MOCK_PROVIDER, blockFips: b1, hoconum: '130152' },
+        { ...MOCK_PROVIDER, blockFips: b2, hoconum: '130077', stateAbbr: 'FL' },
+      ]);
+
+      const fromJsonString = await runToolContract(searchAvailabilityTool, {
+        block_fips: JSON.stringify([b1, b2]),
+      });
+      expect(fromJsonString.isError).not.toBe(true);
+      expect(fromJsonString.structuredContent).toMatchObject({
+        blocks: [
+          { blockFips: b1, totalProviders: 1, hasFiling: true },
+          { blockFips: b2, totalProviders: 1, hasFiling: true },
+        ],
+        totalProviders: 2,
+      });
+      expect(fromJsonString.structuredContent).not.toHaveProperty('blockFips');
+
+      const fromMixedInt = await runToolContract(searchAvailabilityTool, {
+        block_fips: [530330081021016, b2] as unknown as string[],
+      });
+      expect(fromMixedInt.isError).not.toBe(true);
+      expect(fromMixedInt.structuredContent).toMatchObject({
+        blocks: [
+          { blockFips: b1, totalProviders: 1, hasFiling: true },
+          { blockFips: b2, totalProviders: 1, hasFiling: true },
+        ],
+      });
+    });
+
+    it('keeps top-level blockFips for 1-distinct-block arrays including duplicates', async () => {
+      const singleArr = await runToolContract(searchAvailabilityTool, {
+        block_fips: ['530330081021016'],
+      });
+      expect(singleArr.structuredContent).toMatchObject({
+        blockFips: '530330081021016',
+        blocks: [{ blockFips: '530330081021016', totalProviders: 1, hasFiling: true }],
+      });
+
+      const dupArr = await runToolContract(searchAvailabilityTool, {
+        block_fips: ['530330081021016', '530330081021016'],
+      });
+      expect(dupArr.structuredContent).toMatchObject({
+        blockFips: '530330081021016',
+        blocks: [{ blockFips: '530330081021016', totalProviders: 1, hasFiling: true }],
+      });
+      expect(mockGetDeploymentByBlock).toHaveBeenLastCalledWith(
+        '530330081021016',
+        expect.any(Object),
+        expect.any(Object),
+      );
+    });
+
+    it('omits top-level blockFips, preserves request order, counts cross-block distinct providers, and succeeds on mixed valid/unknown blocks', async () => {
+      const b1 = '120950170151015';
+      const b2 = '120950170151016';
+      const b3 = '261279900000003';
+      const missing = '999999999999999';
+      mockGetDeploymentByBlock.mockImplementationOnce(
+        async (_blocks: unknown, opts: { filedBlocks?: Set<string> }) => {
+          opts.filedBlocks?.add(b1);
+          opts.filedBlocks?.add(b2);
+          opts.filedBlocks?.add(b3);
+          return [
+            { ...MOCK_PROVIDER, blockFips: b3, hoconum: '290111', stateAbbr: 'MI', techCode: '60' },
+            { ...MOCK_PROVIDER, blockFips: b2, hoconum: '130235', stateAbbr: 'FL', techCode: '43' },
+            { ...MOCK_PROVIDER, blockFips: b1, hoconum: '290111', stateAbbr: 'FL', techCode: '60' },
+            { ...MOCK_PROVIDER, blockFips: b1, hoconum: '130077', stateAbbr: 'FL', techCode: '12' },
+          ];
+        },
+      );
+
+      // Include duplicates to verify first-occurrence deduplication in request order
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: [b2, b1, b2, missing, b3, b1],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
+        [b2, b1, missing, b3],
+        expect.any(Object),
+        expect.any(Object),
+      );
+
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc).not.toHaveProperty('blockFips');
+      expect(sc).not.toHaveProperty('remainingBlocks');
+      expect(sc).toMatchObject({
+        blocks: [
+          { blockFips: b2, totalProviders: 1, hasFiling: true },
+          { blockFips: b1, totalProviders: 2, hasFiling: true },
+          { blockFips: missing, totalProviders: 0, hasFiling: false },
+          { blockFips: b3, totalProviders: 1, hasFiling: true },
+        ],
+        // 130235, 130077, 290111 (290111 appears in both b1 and b3 — counted once globally)
+        totalProviders: 3,
+        providers: [
+          { blockFips: b2, hoconum: '130235' },
+          { blockFips: b1, hoconum: '130077' },
+          { blockFips: b1, hoconum: '290111' },
+          { blockFips: b3, hoconum: '290111' },
+        ],
+      });
+      expect(sc.notice).toContain(missing);
+
+      const rendered = JSON.stringify(result.content);
+      expect(rendered).toContain('4 Census Blocks');
+      expect(rendered).toContain(`**${missing}:** 0 distinct provider(s) (hasFiling: false)`);
+      expect(rendered).toContain(`**Block:** ${b1}`);
+      expect(rendered).toContain(missing);
+    });
+
+    it('caps reads at 100 distinct blocks, returns overflow in remainingBlocks, and combines notices', async () => {
+      const blocks103 = Array.from(
+        { length: 103 },
+        (_, i) => `36061007600${String(1000 + i).padStart(4, '0')}`,
+      );
+      const legacyNotice =
+        'FCC registration numbers and DBA names are temporarily unavailable for some mirrored offerings. Retry to fetch the missing details.';
+      mockGetDeploymentByBlock.mockImplementationOnce(
+        async (queried: string[], opts: { filedBlocks?: Set<string>; notices?: string[] }) => {
+          for (const fips of queried) opts.filedBlocks?.add(fips);
+          opts.notices?.push(legacyNotice);
+          return queried.map((fips) => ({ ...MOCK_PROVIDER, blockFips: fips }));
+        },
+      );
+
+      // Add duplicates inside the first 100 so deduplication runs before slicing at 100
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: [blocks103[0]!, blocks103[1]!, ...blocks103],
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
+        blocks103.slice(0, 100),
+        expect.any(Object),
+        expect.any(Object),
+      );
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc.remainingBlocks).toEqual(blocks103.slice(100));
+      expect(sc.blocks).toHaveLength(100);
+      expect(sc.notice).toContain('remainingBlocks');
+      expect(sc.notice).toContain(legacyNotice);
+
+      const rendered = JSON.stringify(result.content);
+      expect(rendered).toContain('Remaining Blocks (3)');
+      expect(rendered).toContain(blocks103[102]!);
+      expect(rendered).toContain(legacyNotice);
+    });
+
+    it('throws block_not_found when unfiltered multi-block request has zero filings', async () => {
+      mockGetDeploymentByBlock.mockResolvedValue([]);
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: ['999999999999998', '999999999999999'],
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'block_not_found' },
+        },
+      });
+    });
+
+    it('returns remainingBlocks instead of throwing block_not_found when first 100 of >100 blocks are unfiled', async () => {
+      const blocks105 = Array.from(
+        { length: 105 },
+        (_, i) => `99999000000${String(1000 + i).padStart(4, '0')}`,
+      );
+      mockGetDeploymentByBlock.mockResolvedValueOnce([]);
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: blocks105,
+      });
+      expect(result.isError).not.toBe(true);
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc.blocks).toHaveLength(100);
+      expect(sc.providers).toEqual([]);
+      expect(sc.totalProviders).toBe(0);
+      expect(sc.remainingBlocks).toEqual(blocks105.slice(100));
+      expect(sc.notice).toContain('remainingBlocks');
+      expect(sc.notice).not.toContain('independent of active filters');
+
+      const rendered = JSON.stringify(result.content);
+      expect(rendered).toContain('Remaining Blocks (5)');
+      expect(rendered).toContain(blocks105[104]!);
+    });
+
+    it('distinguishes filtered-out filings (hasFiling: true) from unfiled blocks (hasFiling: false)', async () => {
+      const filed = '120950170151015';
+      const unfiled = '999999999999999';
+
+      // Case 1: single block with filings filtered out
+      mockGetDeploymentByBlock.mockImplementationOnce(
+        async (_blocks: unknown, opts: { filedBlocks?: Set<string> }) => {
+          opts.filedBlocks?.add(filed);
+          return [];
+        },
+      );
+      const singleFiltered = await runToolContract(searchAvailabilityTool, {
+        block_fips: filed,
+        tech_filter: ['90'],
+      });
+      expect(singleFiltered.isError).not.toBe(true);
+      expect(singleFiltered.structuredContent).toMatchObject({
+        blockFips: filed,
+        blocks: [{ blockFips: filed, totalProviders: 0, hasFiling: true }],
+        providers: [],
+        totalProviders: 0,
+      });
+      expect((singleFiltered.structuredContent as Record<string, unknown>).notice).toContain(
+        'FCC Form 477 filings exist',
+      );
+
+      // Case 2: single block with no filings at all under a filter
+      mockGetDeploymentByBlock.mockResolvedValueOnce([]);
+      const singleUnfiled = await runToolContract(searchAvailabilityTool, {
+        block_fips: unfiled,
+        tech_filter: ['90'],
+      });
+      expect(singleUnfiled.isError).not.toBe(true);
+      expect(singleUnfiled.structuredContent).toMatchObject({
+        blockFips: unfiled,
+        blocks: [{ blockFips: unfiled, totalProviders: 0, hasFiling: false }],
+        providers: [],
+        totalProviders: 0,
+      });
+      expect((singleUnfiled.structuredContent as Record<string, unknown>).notice).toContain(
+        'No FCC Form 477 filings exist',
+      );
+
+      // Case 3: mixed filtered-out + unfiled multi-block
+      mockGetDeploymentByBlock.mockImplementationOnce(
+        async (_blocks: unknown, opts: { filedBlocks?: Set<string> }) => {
+          opts.filedBlocks?.add(filed);
+          return [];
+        },
+      );
+      const mixed = await runToolContract(searchAvailabilityTool, {
+        block_fips: [filed, unfiled],
+        tech_filter: ['90'],
+      });
+      expect(mixed.isError).not.toBe(true);
+      expect(mixed.structuredContent).toMatchObject({
+        blocks: [
+          { blockFips: filed, totalProviders: 0, hasFiling: true },
+          { blockFips: unfiled, totalProviders: 0, hasFiling: false },
+        ],
+        providers: [],
+        totalProviders: 0,
+      });
+      const mixedNotice = String((mixed.structuredContent as Record<string, unknown>).notice);
+      expect(mixedNotice).toContain(filed);
+      expect(mixedNotice).toContain(unfiled);
+    });
+
+    it('deterministically sorts duplicate (block, hoconum, techCode, providerId) rows by dbaName', async () => {
+      const dcBlock = '110010010012023';
+      const base = {
+        blockFips: dcBlock,
+        providerId: '78364',
+        frn: '0003721396',
+        providerName: 'US LEC LLC',
+        holdingCompanyName: 'Windstream Holdings, Inc.',
+        hoconum: '131413',
+        stateAbbr: 'DC',
+        techCode: '11',
+        maxDownloadMbps: 0,
+        maxUploadMbps: 0,
+        consumer: false,
+        business: true,
+      };
+      mockGetDeploymentByBlock.mockResolvedValueOnce([
+        { ...base, dbaName: 'US LEC of Virginia, LLC' },
+        { ...base, dbaName: 'PAETEC Business Services' },
+      ]);
+
+      const result = await runToolContract(searchAvailabilityTool, { block_fips: dcBlock });
+      const sc = result.structuredContent as { providers: Array<{ dbaName?: string }> };
+      expect(sc.providers.map((p) => p.dbaName)).toEqual([
+        'PAETEC Business Services',
+        'US LEC of Virginia, LLC',
+      ]);
+    });
   });
 });

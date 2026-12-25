@@ -2,11 +2,18 @@
  * @fileoverview Canonical Area Table filters and source-defined speed pair descriptions.
  * @module tests/services/open-data/area-filters.test
  */
+import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import { compareAreasTool } from '@/mcp-server/tools/definitions/compare-areas.tool.js';
 import { findUnderservedTool } from '@/mcp-server/tools/definitions/find-underserved.tool.js';
 import { getCoverageSummaryTool } from '@/mcp-server/tools/definitions/get-coverage-summary.tool.js';
-import { AREA_SPEED_DESCRIPTION, AREA_TECH_FILTERS } from '@/services/open-data/area-filters.js';
+import {
+  AREA_SPEED_DESCRIPTION,
+  AREA_TECH_FILTERS,
+  AREA_TRIBAL_DESCRIPTION,
+  AREA_URBAN_RURAL_DESCRIPTION,
+  hasSegmentPopulation,
+} from '@/services/open-data/area-filters.js';
 
 describe('Area Table filters', () => {
   it('accepts exactly all 63 nonempty alphabetical subsets of the six source letters', () => {
@@ -21,7 +28,10 @@ describe('Area Table filters', () => {
           .success,
       ).toBe(true);
     }
-    for (const tech of ['', 'fa', 'aa', 'x', '50', 'acfows']) {
+    expect(
+      getCoverageSummaryTool.input.parse({ geography_type: 'nation', tech_filter: '' }).tech_filter,
+    ).toBe('acfow');
+    for (const tech of ['   ', 'fa', 'aa', 'x', '50', 'acfows']) {
       expect(
         getCoverageSummaryTool.input.safeParse({ geography_type: 'nation', tech_filter: tech })
           .success,
@@ -55,5 +65,23 @@ describe('Area Table filters', () => {
     '1000=1000/100',
   ])('describes the metadata pair %s', (pair) => {
     expect(AREA_SPEED_DESCRIPTION).toContain(pair);
+  });
+
+  it('documents 2010 Census (SF-1) provenance across all three Area Table tools', () => {
+    expect(AREA_URBAN_RURAL_DESCRIPTION).toContain('2010 Census (SF-1)');
+    expect(AREA_TRIBAL_DESCRIPTION).toContain('2010 Census (SF-1)');
+    for (const toolDef of [getCoverageSummaryTool, compareAreasTool, findUnderservedTool]) {
+      const schema = z.toJSONSchema(toolDef.input as never, { io: 'input' }) as {
+        properties: Record<string, { description?: string }>;
+      };
+      expect(schema.properties.urban_rural_filter?.description).toContain('2010 Census (SF-1)');
+      expect(schema.properties.tribal_filter?.description).toContain('2010 Census (SF-1)');
+    }
+  });
+
+  it('identifies positive segment population with hasSegmentPopulation', () => {
+    expect(hasSegmentPopulation({ total: 1 })).toBe(true);
+    expect(hasSegmentPopulation({ total: 54_006 })).toBe(true);
+    expect(hasSegmentPopulation({ total: 0 })).toBe(false);
   });
 });

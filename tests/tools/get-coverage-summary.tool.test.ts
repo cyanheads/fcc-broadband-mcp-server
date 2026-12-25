@@ -432,6 +432,46 @@ describe('getCoverageSummaryTool', () => {
     expect(result.geography.id).toBe('0');
   });
 
+  it('treats blank geography_id and optional filters as unset on nation without echoing empty geographyId', async () => {
+    const result = await runToolContract(getCoverageSummaryTool, {
+      geography_type: 'nation',
+      geography_id: '',
+      as_of_date: '',
+      tech_filter: '',
+      speed_down: '',
+      urban_rural_filter: '',
+      tribal_filter: '',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      geography: { type: 'nation', id: '0' },
+      appliedFilters: {
+        geographyType: 'nation',
+        techFilter: 'acfow',
+        speedDownMbps: 25,
+        urbanRuralFilter: 'all',
+        tribalFilter: 'all',
+      },
+    });
+    expect(result.structuredContent).not.toHaveProperty('appliedFilters.geographyId');
+    expect(JSON.stringify(result.content)).toContain('- **Geography:** nation\\n');
+  });
+
+  it('rejects blank geography_id on non-nation with invalid_geography_combo', async () => {
+    const result = await runToolContract(getCoverageSummaryTool, {
+      geography_type: 'state',
+      geography_id: '',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_geography_combo' },
+      },
+    });
+    expect(mockGetAreaSegments).not.toHaveBeenCalled();
+  });
+
   it('throws invalid_geography_combo when geography_id omitted for non-nation type', async () => {
     const ctx = createMockContext({ errors: getCoverageSummaryTool.errors });
     const input = getCoverageSummaryTool.input.parse({ geography_type: 'state' });
@@ -610,5 +650,241 @@ describe('getCoverageSummaryTool', () => {
     expect(text).toContain('30,000');
     expect(text).toContain('15,000');
     expect(text).toContain('5,000');
+  });
+
+  describe('cross-filing geography_not_found messaging (#78)', () => {
+    it.each(['2021-06-30', '2016-12-31'] as const)(
+      'names %s, mentions cross-filing ID differences, points to fcc_search_geographies, and omits format blame',
+      async (asOfDate) => {
+        mockGetAreaSegments.mockResolvedValue([]);
+        const result = await runToolContract(getCoverageSummaryTool, {
+          geography_type: 'county',
+          geography_id: '02063',
+          as_of_date: asOfDate,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.NotFound,
+            message: expect.stringContaining(asOfDate),
+            data: {
+              reason: 'geography_not_found',
+              recovery: {
+                hint: expect.stringContaining(`as_of_date="${asOfDate}"`),
+              },
+            },
+          },
+        });
+        const serialized = JSON.stringify(result);
+        expect(serialized).toContain('fcc_search_geographies');
+        expect(serialized).toContain('differ between Form 477 filings');
+        expect(serialized).not.toMatch(/FIPS code format|invalid/i);
+      },
+    );
+  });
+
+  describe('include_history 10-filing trend (#82)', () => {
+    it('leaves include_history: false unchanged with no history fields or boundary notice', async () => {
+      const result = await runToolContract(getCoverageSummaryTool, {
+        geography_type: 'cd',
+        geography_id: '4201',
+        include_history: false,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('history');
+      expect(result.structuredContent).not.toHaveProperty('historyMissingDates');
+      expect(result.structuredContent).not.toHaveProperty('historyUnavailableDates');
+      expect(result.structuredContent).not.toHaveProperty('vintageNotice');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(mockGetAreaSegments).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails fast with geography_not_found and aborts in-flight history reads in finally', async () => {
+      const historySignals: AbortSignal[] = [];
+      mockGetAreaSegments.mockImplementation((options, ctx) => {
+        if (options.asOfDate === '2021-06-30') {
+          return Promise.resolve([]);
+        }
+        historySignals.push(ctx.signal);
+        return new Promise((_resolve, reject) => {
+          ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true });
+        });
+      });
+
+      const result = await runToolContract(getCoverageSummaryTool, {
+        geography_type: 'county',
+        geography_id: '02261',
+        as_of_date: '2021-06-30',
+        include_history: true,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'geography_not_found' },
+        },
+      });
+      expect(historySignals).toHaveLength(9);
+      for (const signal of historySignals) {
+        expect(signal.aborted).toBe(true);
+      }
+    });
+
+    it('degrades timed-out (30s) and failing history filings to historyUnavailableDates without failing main summary', async () => {
+      vi.useFakeTimers();
+      mockGetAreaSegments.mockImplementation((options, ctx) => {
+        if (options.asOfDate === '2018-06-30') {
+          return Promise.reject(new Error('upstream 503'));
+        }
+        if (options.asOfDate === '2019-12-31') {
+          return new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true });
+          });
+        }
+        return Promise.resolve([MOCK_SEGMENT]);
+      });
+
+      const pending = runToolContract(getCoverageSummaryTool, {
+        geography_type: 'county',
+        geography_id: '54103',
+        include_history: true,
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      const result = await pending;
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        population: { total: 100000 },
+        historyUnavailableDates: ['2018-06-30', '2019-12-31'],
+        vintageNotice: expect.stringContaining('December 2020'),
+      });
+      const parsed = getCoverageSummaryTool.output.parse(result.structuredContent);
+      expect(parsed.history).toHaveLength(8);
+      expect(parsed.historyMissingDates).toBeUndefined();
+      expect(JSON.stringify(result.content)).toContain(
+        '**Filings Unavailable (Retry Later):** 2018-06-30, 2019-12-31',
+      );
+    });
+
+    it('rethrows caller cancellation during history reads instead of recording historyUnavailableDates', async () => {
+      const controller = new AbortController();
+      const abortError = new Error('caller cancelled');
+      mockGetAreaSegments.mockImplementation((options, ctx) => {
+        if (options.asOfDate === '2021-06-30') {
+          return Promise.resolve([MOCK_SEGMENT]);
+        }
+        if (options.asOfDate === '2019-06-30') {
+          return new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(abortError), { once: true });
+            queueMicrotask(() => controller.abort(abortError));
+          });
+        }
+        return Promise.resolve([MOCK_SEGMENT]);
+      });
+
+      const ctx = createMockContext({
+        errors: getCoverageSummaryTool.errors,
+        signal: controller.signal,
+      });
+      const input = getCoverageSummaryTool.input.parse({
+        geography_type: 'county',
+        geography_id: '54103',
+        include_history: true,
+      });
+      await expect(getCoverageSummaryTool.handler(input, ctx)).rejects.toBe(abortError);
+    });
+
+    it.each([
+      ['cd', '4201', true],
+      ['place', '5613150', true],
+      ['cbsa', '16220', true],
+      ['tribal', '2430R', true],
+      ['county', '54103', false],
+      ['state', '28', false],
+      ['nation', undefined, false],
+    ] as const)(
+      'emits boundary-change notice for %s when include_history=true: %s',
+      async (geographyType, geographyId, expectsNotice) => {
+        const result = await runToolContract(getCoverageSummaryTool, {
+          geography_type: geographyType,
+          ...(geographyId !== undefined && { geography_id: geographyId }),
+          include_history: true,
+        });
+        expect(result.isError).toBeFalsy();
+        const notice = (result.structuredContent as { notice?: string }).notice;
+        if (expectsNotice) {
+          expect(notice).toContain('boundaries under the same ID can change');
+          expect(JSON.stringify(result.content)).toContain(
+            'boundaries under the same ID can change',
+          );
+        } else {
+          expect(notice).toBeUndefined();
+        }
+      },
+    );
+
+    it('formats history with optional percentages, Dec 2020 boundary divider, missing/unavailable lists, and synthetic parity sentinels safely', () => {
+      const output = {
+        geography: { type: 'cd', id: '4201', name: 'Congressional District 1, PA' },
+        techFilter: 'acfow',
+        speedDownMbps: 25,
+        population: {
+          noCoverage: 0,
+          oneProvider: 0,
+          twoProviders: 0,
+          threeOrMore: 0,
+          total: 0,
+        },
+        coveragePct: 0,
+        unservedPct: 0,
+        competitivePct: 0,
+        breakdown: [],
+        dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
+        vintageNotice:
+          'The Form 477 Area Table series has a discontinuity at December 2020. Differences across that boundary cannot be attributed to coverage change alone.',
+        history: [
+          {
+            asOfDate: '2017-12-31',
+            total: 0,
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+          },
+          {
+            asOfDate: '2020-12-31',
+            total: 55988,
+            noCoverage: 173,
+            oneProvider: 3855,
+            twoProviders: 29052,
+            threeOrMore: 22908,
+            unservedPct: 0.3,
+            coveragePct: 99.7,
+          },
+          {
+            asOfDate: 'MCPPARITY12Z',
+            total: 10,
+            noCoverage: 1,
+            oneProvider: 2,
+            twoProviders: 3,
+            threeOrMore: 4,
+            unservedPct: 10,
+            coveragePct: 90,
+          },
+        ],
+        historyMissingDates: ['2020-06-30'],
+        historyUnavailableDates: ['2021-06-30'],
+      };
+      const blocks = getCoverageSummaryTool.format!(output);
+      const text = (blocks[0] as { text: string }).text;
+      expect(text).toContain('### Filing History (Oldest First)');
+      expect(text).toContain('| 2017-12-31 | 0 | 0 | 0 | 0 | 0 | — | — |');
+      expect(text).toContain('| — *Dec 2020 series discontinuity* — | — | — | — | — | — | — | — |');
+      expect(text).toContain(
+        '| 2020-12-31 | 55,988 | 173 | 3,855 | 29,052 | 22,908 | 0.3% | 99.7% |',
+      );
+      expect(text).toContain('MCPPARITY12Z');
+      expect(text).toContain('**Filings Without Area Rows:** 2020-06-30');
+      expect(text).toContain('**Filings Unavailable (Retry Later):** 2021-06-30');
+    });
   });
 });

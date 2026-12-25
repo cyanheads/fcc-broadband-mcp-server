@@ -1,7 +1,7 @@
 /**
  * @fileoverview FCC Open Data (Socrata) service — wraps opendata.fcc.gov for Form 477 data.
  * Provides access to block-level deployment, area coverage summaries, and provider data.
- * Area coverage can use earlier filings. Block-level and provider data use June 2021.
+ * Area coverage and provider profiles can use earlier filings. Block-level deployment and provider search use June 2021.
  * @module services/open-data/open-data-service
  */
 
@@ -19,17 +19,22 @@ import type { ServerConfig } from '@/config/server-config.js';
 import {
   AREA_TABLE_BY_DATE,
   type AreaFilingDate,
+  DEPLOYMENT_TABLE_BY_DATE,
   LATEST_AREA_FILING_DATE,
+  PROVIDER_TABLE_BY_DATE,
 } from './area-filing-periods.js';
 import { Form477Mirror, type MirroredDeploymentRow } from './mirror/form477-mirror.js';
 import { prefixUpperBound } from './mirror/state-fips.js';
 import { MAX_PROVIDER_SEARCH_ROWS, MAX_SCAN_ROWS } from './mirror/stores.js';
+import { foldSearchName } from './name-fold.js';
 import { type NameAvailability, readOptionalNames } from './name-lookup.js';
 import {
   type AreaScanResult,
   type AreaSegment,
+  type AreaStats,
   DATASET_IDS,
   type DeploymentRecord,
+  DOWNLOAD_SPEED_TIER_COLUMNS,
   GEOGRAPHY_TYPES,
   type GeographyMatch,
   type GeographySearchResult,
@@ -37,11 +42,14 @@ import {
   type ProviderFootprint,
   type ProviderSearchFilters,
   type ProviderSearchResult,
+  type ProviderSummary,
+  type ProviderTechnologyPopulation,
   type RawAreaRow,
   type RawDeploymentRow,
   type RawGeographyRow,
   type RawProviderRow,
   type RawProviderSummaryRow,
+  sortDeploymentRecords,
   UPLOAD_SPEED_TIER_COLUMNS,
 } from './types.js';
 
@@ -50,10 +58,9 @@ const TIMEOUT_MS = 30_000;
 const DEFAULT_LIMIT = 1000;
 const MAX_LIMIT = 50000;
 
-/** Escape literal characters in a case-insensitive Socrata contains predicate. */
+/** Fold and escape literal characters in a Socrata unaccent(upper(col)) contains predicate. */
 function soqlContainsFragment(fragment: string): string {
-  return fragment
-    .toUpperCase()
+  return foldSearchName(fragment)
     .replaceAll('\\', '\\\\')
     .replaceAll('%', '\\%')
     .replaceAll('_', '\\_')
@@ -66,6 +73,8 @@ function soqlContainsFragment(fragment: string): string {
  */
 const DEPLOYMENT_IDENTITY_BUDGET_MS = 10_000;
 const DEPLOYMENT_IDENTITY_BATCH_SIZE = 100;
+const LEGACY_IDENTITY_UNAVAILABLE_NOTICE =
+  'FCC registration numbers and DBA names are temporarily unavailable for some mirrored offerings. Retry to fetch the missing details.';
 const deploymentIdentityRows = z.array(
   z.object({
     sid: z.string(),
@@ -73,6 +82,23 @@ const deploymentIdentityRows = z.array(
     dbaname: z.string().nullish(),
   }),
 );
+
+/** Shared post-read filter for live and mirrored block deployment rows. */
+function matchesDeploymentFilters(
+  row: RawDeploymentRow,
+  techSet: ReadonlySet<string> | undefined,
+  minSpeedDown: number | undefined,
+  consumer: boolean | undefined,
+): boolean {
+  if (techSet && !techSet.has(row.techcode ?? '')) return false;
+  if (minSpeedDown !== undefined) {
+    const maxDown = Number.parseFloat(row.maxaddown ?? '');
+    if (!(maxDown >= minSpeedDown)) return false;
+  }
+  if (consumer === true && row.consumer !== '1') return false;
+  if (consumer === false && row.business !== '1') return false;
+  return true;
+}
 
 /**
  * Raw Area Table rows one type-wide scan may read before grouping. Bound to the
@@ -153,29 +179,26 @@ function searchTimeoutError(): McpError {
   );
 }
 
-/** Accumulates area table rows into a per-id stats map. */
-function accumulateAreaRows(rows: RawAreaRow[]): Map<
-  string,
-  {
-    id: string;
-    noCoverage: number;
-    oneProvider: number;
-    twoProviders: number;
-    threeOrMore: number;
-    total: number;
-  }
-> {
-  const byId = new Map<
-    string,
-    {
-      id: string;
-      noCoverage: number;
-      oneProvider: number;
-      twoProviders: number;
-      threeOrMore: number;
-      total: number;
-    }
-  >();
+/**
+ * Accumulates area table rows into a per-id stats map. When segment filters
+ * are supplied, every ID present in `rows` still receives an entry (with zero
+ * counts if no row matched the selected segment) so callers can distinguish
+ * matched empty-segment geographies from IDs absent from the Area Table.
+ */
+function accumulateAreaRows(
+  rows: RawAreaRow[],
+  filters?: {
+    urbanRuralFilter?: 'all' | 'R' | 'U' | undefined;
+    tribalFilter?: 'all' | 'T' | 'N' | undefined;
+  },
+): Map<string, AreaStats> {
+  const urbanRural =
+    filters?.urbanRuralFilter && filters.urbanRuralFilter !== 'all'
+      ? filters.urbanRuralFilter
+      : undefined;
+  const tribal =
+    filters?.tribalFilter && filters.tribalFilter !== 'all' ? filters.tribalFilter : undefined;
+  const byId = new Map<string, AreaStats>();
   for (const r of rows) {
     const id = r.id ?? '';
     let entry = byId.get(id);
@@ -183,6 +206,8 @@ function accumulateAreaRows(rows: RawAreaRow[]): Map<
       entry = { id, noCoverage: 0, oneProvider: 0, twoProviders: 0, threeOrMore: 0, total: 0 };
       byId.set(id, entry);
     }
+    if (urbanRural && r.urban_rural !== urbanRural) continue;
+    if (tribal && r.tribal_non !== tribal) continue;
     const n0 = parseInt(r.has_0 ?? '0', 10);
     const n1 = parseInt(r.has_1 ?? '0', 10);
     const n2 = parseInt(r.has_2 ?? '0', 10);
@@ -196,33 +221,15 @@ function accumulateAreaRows(rows: RawAreaRow[]): Map<
   return byId;
 }
 
-const SPEED_TIERS = ['d_1', 'd_2', 'd_3', 'd_4', 'd_5', 'd_6', 'd_7', 'd_8'] as const;
-
-/**
- * Population covered at each download speed tier, read off the provider
- * summary's `tech='all'` row — the FCC's own non-overlapping national total.
- * Summing the rows instead multiplies the same population by however many
- * roll-ups and technologies the provider reports. Empty when the provider has
- * no rows in the summary table, which is how business-only carriers appear:
- * present in the deployment table, absent from the population rollup.
- */
-function nationalSpeedTiers(rows: RawProviderSummaryRow[]): Record<string, number> {
-  const rollup = rows.find((row) => row.tech === 'all');
-  if (!rollup) return {};
+/** Extract non-negative integer tier counts in FCC threshold order, omitting sparse/malformed values. */
+function extractTierPopulation<T extends keyof RawProviderSummaryRow>(
+  row: RawProviderSummaryRow | undefined,
+  columns: readonly T[],
+): Record<string, number> {
+  if (!row) return {};
   const tiers: Record<string, number> = {};
-  for (const tier of SPEED_TIERS) {
-    tiers[tier] = parseInt(rollup[tier] ?? '0', 10);
-  }
-  return tiers;
-}
-
-/** Upload distribution from the same FCC national all-technology roll-up. */
-function nationalUploadSpeedTiers(rows: RawProviderSummaryRow[]): Record<string, number> {
-  const rollup = rows.find((row) => row.tech === 'all');
-  if (!rollup) return {};
-  const tiers: Record<string, number> = {};
-  for (const tier of UPLOAD_SPEED_TIER_COLUMNS) {
-    const population = rollup[tier];
+  for (const tier of columns) {
+    const population = row[tier];
     if (population !== undefined && /^\d+$/.test(population)) {
       tiers[tier] = Number(population);
     }
@@ -230,12 +237,47 @@ function nationalUploadSpeedTiers(rows: RawProviderSummaryRow[]): Record<string,
   return tiers;
 }
 
-/** The individual technology codes behind a provider's summary rows, roll-ups excluded. */
-function technologyCodes(rows: RawProviderSummaryRow[]): string[] {
-  const codes = rows
-    .map((row) => row.tech ?? '')
-    .filter((tech) => tech && !PROVIDER_SUMMARY_ROLLUP_TECHS.has(tech));
-  return [...new Set(codes)].sort();
+/**
+ * Per-technology download and upload population maps, excluding FCC rollup rows
+ * (`all`, `adsl`, `cable`, `other`), sorted by technology code to stay aligned
+ * 1:1 with `techCodes`.
+ */
+function buildTechnologyPopulation(rows: RawProviderSummaryRow[]): ProviderTechnologyPopulation[] {
+  const byTech = new Map<string, RawProviderSummaryRow>();
+  for (const row of rows) {
+    const tech = row.tech ?? '';
+    if (!tech || PROVIDER_SUMMARY_ROLLUP_TECHS.has(tech)) continue;
+    if (!byTech.has(tech)) byTech.set(tech, row);
+  }
+  return [...byTech.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([techCode, row]) => ({
+      techCode,
+      speedTierPopulation: extractTierPopulation(row, DOWNLOAD_SPEED_TIER_COLUMNS),
+      uploadSpeedTierPopulation: extractTierPopulation(row, UPLOAD_SPEED_TIER_COLUMNS),
+    }));
+}
+
+/**
+ * Normalizes one holding company's provider-summary rows across live and mirror paths.
+ * National totals come from the `tech='all'` rollup row so overlapping technologies are
+ * counted once each; individual technologies are kept alongside in `technologyPopulation`.
+ */
+function buildProviderSummary(
+  hoconum: string,
+  holdingCompanyName: string,
+  rows: RawProviderSummaryRow[],
+): ProviderSummary {
+  const rollup = rows.find((row) => row.tech === 'all');
+  const technologyPopulation = buildTechnologyPopulation(rows);
+  return {
+    hoconum,
+    holdingCompanyName,
+    techCodes: technologyPopulation.map((entry) => entry.techCode),
+    speedTierPopulation: extractTierPopulation(rollup, DOWNLOAD_SPEED_TIER_COLUMNS),
+    uploadSpeedTierPopulation: extractTierPopulation(rollup, UPLOAD_SPEED_TIER_COLUMNS),
+    technologyPopulation,
+  };
 }
 
 /** Query parameters for a Socrata SoQL request. */
@@ -406,18 +448,19 @@ export class OpenDataService {
   ): Promise<{ rows: T[]; truncated: boolean }> {
     const results: T[] = [];
     let offset = 0;
-    const limit = Math.min(params.$limit ?? DEFAULT_LIMIT, DEFAULT_LIMIT);
+    const limit = Math.min(params.$limit ?? DEFAULT_LIMIT, MAX_LIMIT);
     let reachedEnd = false;
 
     while (results.length < maxRows) {
-      const url = this.buildUrl(datasetId, { ...params, $limit: limit, $offset: offset });
+      const pageLimit = Math.min(limit, maxRows - results.length);
+      const url = this.buildUrl(datasetId, { ...params, $limit: pageLimit, $offset: offset });
       const page = await this.fetchJson<T>(url, ctx);
       results.push(...page);
-      if (page.length < limit) {
+      if (page.length < pageLimit) {
         reachedEnd = true;
         break;
       }
-      offset += limit;
+      offset += pageLimit;
     }
 
     return { rows: results.slice(0, maxRows), truncated: !reachedEnd };
@@ -443,6 +486,7 @@ export class OpenDataService {
     mirror: Form477Mirror,
     rows: MirroredDeploymentRow[],
     ctx: Context,
+    notices?: string[],
   ): Promise<void> {
     ctx.signal.throwIfAborted();
     const missing = new Map<string, MirroredDeploymentRow>();
@@ -501,76 +545,110 @@ export class OpenDataService {
       }
     }
     if (missing.size > 0) {
-      ctx.enrich.notice(
-        'FCC registration numbers and DBA names are temporarily unavailable for some mirrored offerings. Retry to fetch the missing details.',
-      );
+      if (notices) {
+        notices.push(LEGACY_IDENTITY_UNAVAILABLE_NOTICE);
+      } else {
+        ctx.enrich.notice(LEGACY_IDENTITY_UNAVAILABLE_NOTICE);
+      }
     }
   }
 
   /**
-   * Fetches deployment records for a specific census block.
+   * Fetches deployment records for one or more 2010 census blocks.
+   * Reads unfiltered by blockcode on both mirror and live paths so callers can
+   * distinguish unfiled blocks from filtered-out offerings via `options.filedBlocks`,
+   * applies one shared filter in memory, runs legacy mirror identity backfill
+   * strictly on post-filter rows, and returns deterministically sorted records.
    */
   async getDeploymentByBlock(
-    blockFips: string,
+    blockFips: string | readonly string[],
     options: {
       techCodes?: string[];
       minSpeedDown?: number;
       consumer?: boolean;
+      filedBlocks?: Set<string>;
+      notices?: string[];
     },
     ctx: Context,
   ): Promise<DeploymentRecord[]> {
+    ctx.signal.throwIfAborted();
+    const requestedBlocks = typeof blockFips === 'string' ? [blockFips] : [...new Set(blockFips)];
+    const [onlyBlock] = requestedBlocks;
+    if (onlyBlock === undefined) return [];
+    const fallbackBlock = requestedBlocks.length === 1 ? onlyBlock : '';
+
     const local = await this.fromMirror(ctx, 'deployment', async (mirror) => {
-      const rows = await mirror.deploymentByBlock(blockFips, options);
+      const rows = await mirror.deploymentByBlock(requestedBlocks);
       return rows ? { mirror, rows } : undefined;
     });
-    let rows: RawDeploymentRow[];
-    if (local) {
-      await this.fillLegacyDeploymentIdentity(local.mirror, local.rows, ctx);
-      rows = local.rows;
-    } else {
-      const conditions: string[] = [`blockcode='${blockFips}'`];
-      if (options.techCodes?.length) {
-        const techList = options.techCodes.map((t) => `'${t}'`).join(',');
-        conditions.push(`techcode IN (${techList})`);
-      }
-      if (options.minSpeedDown !== undefined) {
-        conditions.push(`maxaddown>=${options.minSpeedDown}`);
-      }
-      if (options.consumer === true) {
-        conditions.push(`consumer='1'`);
-      } else if (options.consumer === false) {
-        conditions.push(`business='1'`);
-      }
 
-      rows = await this.fetchAllPages<RawDeploymentRow>(
+    let rawRows: RawDeploymentRow[];
+    if (local) {
+      rawRows = local.rows;
+    } else {
+      const where =
+        requestedBlocks.length === 1
+          ? `blockcode='${requestedBlocks[0]}'`
+          : `blockcode in (${requestedBlocks.map((b) => `'${b}'`).join(',')})`;
+      const page = await this.fetchPagesUpTo<RawDeploymentRow>(
         DATASET_IDS.DEPLOYMENT,
         {
-          $where: conditions.join(' AND '),
-          $limit: DEFAULT_LIMIT,
+          $where: where,
+          $order: ':id',
+          $limit: MAX_LIMIT,
         },
         ctx,
+        MAX_LIMIT,
+      );
+      rawRows = page.rows;
+    }
+
+    if (options.filedBlocks) {
+      for (const row of rawRows) {
+        const code = row.blockcode ?? fallbackBlock;
+        if (code) options.filedBlocks.add(code);
+      }
+    }
+
+    const techSet = options.techCodes?.length ? new Set(options.techCodes) : undefined;
+    const filteredRows = rawRows.filter((row) =>
+      matchesDeploymentFilters(row, techSet, options.minSpeedDown, options.consumer),
+    );
+
+    if (local && filteredRows.length > 0) {
+      await this.fillLegacyDeploymentIdentity(
+        local.mirror,
+        filteredRows as MirroredDeploymentRow[],
+        ctx,
+        options.notices,
       );
     }
 
-    if (rows.length === 0) {
+    if (filteredRows.length === 0) {
       return [];
     }
 
-    return rows.map((r) => ({
-      blockFips: r.blockcode ?? blockFips,
-      providerId: r.provider_id ?? '',
-      providerName: r.providername ?? '',
-      ...(r.frn && { frn: r.frn }),
-      ...(r.dbaname && { dbaName: r.dbaname }),
-      holdingCompanyName: r.holdingcompanyname ?? '',
-      hoconum: r.hoconum ?? '',
-      stateAbbr: r.stateabbr ?? '',
-      techCode: r.techcode ?? '',
-      maxDownloadMbps: parseFloat(r.maxaddown ?? '0'),
-      maxUploadMbps: parseFloat(r.maxadup ?? '0'),
-      consumer: r.consumer === '1',
-      business: r.business === '1',
-    }));
+    const mapped = filteredRows.map((r) => {
+      const maxDownloadMbps = Number.parseFloat(r.maxaddown ?? '0');
+      const maxUploadMbps = Number.parseFloat(r.maxadup ?? '0');
+      return {
+        blockFips: r.blockcode ?? fallbackBlock,
+        providerId: r.provider_id ?? '',
+        providerName: r.providername ?? '',
+        ...(r.frn && { frn: r.frn }),
+        ...(r.dbaname && { dbaName: r.dbaname }),
+        holdingCompanyName: r.holdingcompanyname ?? '',
+        hoconum: r.hoconum ?? '',
+        stateAbbr: r.stateabbr ?? '',
+        techCode: r.techcode ?? '',
+        maxDownloadMbps: Number.isNaN(maxDownloadMbps) ? 0 : maxDownloadMbps,
+        maxUploadMbps: Number.isNaN(maxUploadMbps) ? 0 : maxUploadMbps,
+        consumer: r.consumer === '1',
+        business: r.business === '1',
+      };
+    });
+
+    return sortDeploymentRecords(mapped, requestedBlocks);
   }
 
   /**
@@ -652,6 +730,9 @@ export class OpenDataService {
   /**
    * Aggregates every segment in sequential batches of at most 50 geography
    * IDs, sharing one 48 second deadline across all batches and retries.
+   * Segment filtering runs in memory over the unfiltered batch rows so both
+   * live and mirror paths distinguish matched zero-population segments from
+   * unmatched IDs without issuing an extra request.
    */
   async getAreaStatsBatch(
     options: {
@@ -660,6 +741,8 @@ export class OpenDataService {
       geographyIds: string[];
       techFilter: string;
       speedDown: string;
+      urbanRuralFilter?: 'all' | 'R' | 'U';
+      tribalFilter?: 'all' | 'T' | 'N';
     },
     ctx: Context,
   ): Promise<
@@ -706,7 +789,10 @@ export class OpenDataService {
       rows.push(...batch);
     }
 
-    const byId = accumulateAreaRows(rows);
+    const byId = accumulateAreaRows(rows, {
+      urbanRuralFilter: options.urbanRuralFilter,
+      tribalFilter: options.tribalFilter,
+    });
     return Array.from(byId.values()).map((e) => ({
       ...e,
       type: options.geographyType,
@@ -728,6 +814,7 @@ export class OpenDataService {
       techFilter: string;
       speedDown: string;
       urbanRuralFilter?: 'all' | 'R' | 'U';
+      tribalFilter?: 'all' | 'T' | 'N';
       stateFipsPrefix?: string;
       cbsaState?: string;
     },
@@ -758,6 +845,10 @@ export class OpenDataService {
         conditions.push(`urban_rural='${options.urbanRuralFilter}'`);
       }
 
+      if (options.tribalFilter && options.tribalFilter !== 'all') {
+        conditions.push(`tribal_non='${options.tribalFilter}'`);
+      }
+
       if (options.stateFipsPrefix) {
         conditions.push(`id LIKE '${options.stateFipsPrefix}%'`);
       }
@@ -766,7 +857,8 @@ export class OpenDataService {
         AREA_TABLE_BY_DATE[asOfDate],
         {
           $where: conditions.join(' AND '),
-          $limit: DEFAULT_LIMIT,
+          $order: ':id',
+          $limit: MAX_AREA_SCAN_ROWS,
         },
         ctx,
         MAX_AREA_SCAN_ROWS,
@@ -925,7 +1017,7 @@ export class OpenDataService {
         const conditions: string[] = [];
         if (options.nameSearch?.trim()) {
           conditions.push(
-            `contains(upper(holdingcompanyname),'${soqlContainsFragment(options.nameSearch)}')`,
+            `contains(unaccent(upper(holdingcompanyname)),'${soqlContainsFragment(options.nameSearch)}')`,
           );
         }
         if (options.state) {
@@ -1004,9 +1096,16 @@ export class OpenDataService {
   }
 
   /**
-   * Fetches the national profile for one holding company: its name from the
-   * deployment table, its covered population and technology codes from the
-   * provider summary table. `null` when no deployment row carries the hoconum.
+   * Fetches the national profile for one holding company at a Form 477 filing
+   * date: its name from that filing's deployment table, its covered population
+   * (all-technology rollup and per-technology rows) and technology codes from
+   * that filing's provider summary table. `null` when no deployment row in that
+   * filing carries the hoconum.
+   *
+   * June 2021 (`2021-06-30`) serves from the local mirror when enabled and
+   * covered; earlier filings always bypass the June 2021 mirror and run two
+   * parallel live point queries (`Promise.all`) against that filing's
+   * Deployment Table and Provider Table.
    *
    * Both queries are single-key point lookups — no `GROUP BY`. Grouping the
    * 78M-row deployment table by one hoconum is bounded by how many rows match
@@ -1016,30 +1115,22 @@ export class OpenDataService {
    * codes are already in the summary rows fetched alongside it.
    *
    * `hoconum` is interpolated directly: the tool schema constrains it to digits
-   * before it reaches here, matching the column's own numeric type.
+   * before it reaches here, matching both text (2016–2017) and numeric
+   * (2018–2021) columns on Socrata.
    */
   async getProviderSummary(
     hoconum: string,
     ctx: Context,
-  ): Promise<{
-    hoconum: string;
-    holdingCompanyName: string;
-    techCodes: string[];
-    speedTierPopulation: Record<string, number>;
-    uploadSpeedTierPopulation: Record<string, number>;
-  } | null> {
-    const fromMirror = await this.fromMirror(ctx, 'provider-summary', (m) =>
-      m.providerSummary(hoconum),
-    );
-    if (fromMirror !== undefined) {
-      if (fromMirror === null) return null;
-      return {
-        hoconum,
-        holdingCompanyName: fromMirror.holdingCompanyName,
-        techCodes: technologyCodes(fromMirror.summaryRows),
-        speedTierPopulation: nationalSpeedTiers(fromMirror.summaryRows),
-        uploadSpeedTierPopulation: nationalUploadSpeedTiers(fromMirror.summaryRows),
-      };
+    asOfDate: AreaFilingDate = LATEST_AREA_FILING_DATE,
+  ): Promise<ProviderSummary | null> {
+    if (asOfDate === LATEST_AREA_FILING_DATE) {
+      const fromMirror = await this.fromMirror(ctx, 'provider-summary', (m) =>
+        m.providerSummary(hoconum),
+      );
+      if (fromMirror !== undefined) {
+        if (fromMirror === null) return null;
+        return buildProviderSummary(hoconum, fromMirror.holdingCompanyName, fromMirror.summaryRows);
+      }
     }
 
     /*
@@ -1056,17 +1147,20 @@ export class OpenDataService {
           reason: 'live_provider_timeout',
           retryable: false,
           recovery: {
-            hint: 'FCC Open Data is not serving this lookup right now; try again later. Operators can enable the local Form 477 mirror (FCC_MIRROR_ENABLED=true) to serve provider profiles locally.',
+            hint:
+              asOfDate === LATEST_AREA_FILING_DATE
+                ? 'FCC Open Data is not serving this lookup right now; try again later. Operators can enable the local Form 477 mirror (FCC_MIRROR_ENABLED=true) to serve June 2021 provider profiles locally.'
+                : 'FCC Open Data is not serving this historical filing lookup right now; try again later.',
           },
         },
       );
 
-    const nameUrl = this.buildUrl(DATASET_IDS.DEPLOYMENT, {
+    const nameUrl = this.buildUrl(DEPLOYMENT_TABLE_BY_DATE[asOfDate], {
       $select: 'hoconum,holdingcompanyname',
       $where: `hoconum='${hoconum}'`,
       $limit: 1,
     });
-    const summaryUrl = this.buildUrl(DATASET_IDS.PROVIDER_SUMMARY, {
+    const summaryUrl = this.buildUrl(PROVIDER_TABLE_BY_DATE[asOfDate], {
       $where: `hoconum='${hoconum}'`,
       $limit: DEFAULT_LIMIT,
     });
@@ -1080,21 +1174,16 @@ export class OpenDataService {
       return null;
     }
 
-    return {
-      hoconum,
-      holdingCompanyName: nameRows[0]?.holdingcompanyname ?? '',
-      techCodes: technologyCodes(summaryRows),
-      speedTierPopulation: nationalSpeedTiers(summaryRows),
-      uploadSpeedTierPopulation: nationalUploadSpeedTiers(summaryRows),
-    };
+    return buildProviderSummary(hoconum, nameRows[0]?.holdingcompanyname ?? '', summaryRows);
   }
 
   /**
-   * Searches distinct 2021 geography names with one-row lookahead. Always live:
-   * the optional mirror does not retain the geography lookup's year column.
+   * Searches distinct geography names for a Form 477 filing year with one-row lookahead.
+   * Always live: the optional mirror does not retain the geography lookup's year column.
    */
   async searchGeographies(
     options: {
+      asOfDate?: AreaFilingDate;
       name: string;
       geographyType?: GeographyMatch['geography_type'];
       limit: number;
@@ -1102,6 +1191,7 @@ export class OpenDataService {
     },
     ctx: Context,
   ): Promise<GeographySearchResult> {
+    const year = (options.asOfDate ?? LATEST_AREA_FILING_DATE).slice(0, 4);
     const name = soqlContainsFragment(options.name);
     const typeFilter = options.geographyType
       ? `type='${options.geographyType}'`
@@ -1109,7 +1199,7 @@ export class OpenDataService {
     const rows = await this.fetchJson<RawGeographyRow>(
       this.buildUrl(DATASET_IDS.GEOGRAPHY_LOOKUP, {
         $select: 'type,geoid,name',
-        $where: `year='2021' AND ${typeFilter} AND contains(upper(name),'${name}')`,
+        $where: `year='${year}' AND ${typeFilter} AND contains(unaccent(upper(name)),'${name}')`,
         $group: 'type,geoid,name',
         $order: 'name,type,geoid',
         $limit: options.limit + 1,

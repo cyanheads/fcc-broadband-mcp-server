@@ -1,8 +1,12 @@
 /**
- * @fileoverview Discover 2021 geography IDs by literal name fragment.
+ * @fileoverview Discover Form 477 geography IDs by literal name fragment for a filing year.
  * @module mcp-server/tools/definitions/search-geographies.tool
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import {
+  areaFilingDateInput,
+  LATEST_AREA_FILING_DATE,
+} from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { GEOGRAPHY_TYPES } from '@/services/open-data/types.js';
 import { pageLimit } from '../page-limit.js';
@@ -14,7 +18,7 @@ const page = pageLimit(TOOL_NAME, 12_500, 20);
 export const searchGeographiesTool = tool(TOOL_NAME, {
   title: 'Search Geographies',
   description:
-    'Find states, counties, congressional districts (cd), census places, CBSAs (metro areas), and tribal areas by case-insensitive literal name substring in the 2021 FCC geography lookup. Keep ambiguous matches distinct and choose the geography_type and geography_id to pass to fcc_get_coverage_summary. Include a location qualifier in name to narrow results; names do not establish exhaustive state membership. Always queries live FCC Open Data, even with the Form 477 mirror enabled, and needs no BDC credentials. Follow nextOffset until absent; no total match count is computed.',
+    'Find states, counties, congressional districts (cd), census places, CBSAs (metro areas), and tribal areas by case-insensitive literal name substring in the FCC geography lookup for the selected Form 477 filing year (June 2021 by default). Pass as_of_date to resolve IDs for an earlier filing when geography codes or boundaries differ across filings. Keep ambiguous matches distinct and choose the geography_type and geography_id to pass to fcc_get_coverage_summary. Include a location qualifier in name to narrow results; names do not establish exhaustive state membership. Always queries live FCC Open Data, even with the Form 477 mirror enabled, and needs no BDC credentials. Follow nextOffset until absent; no total match count is computed.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
   input: z.object({
     name: z
@@ -22,7 +26,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
       .trim()
       .min(1)
       .describe(
-        'Nonblank literal name fragment, such as "Casper, WY". Apostrophes, percent signs and underscores are literal characters.',
+        'Nonblank literal name fragment, such as "Casper, WY". Matching ignores case, accents, curly quotes, dash variants, and repeated whitespace; percent signs and underscores are literal characters, and abbreviations are not expanded ("Saint Louis" does not match "St. Louis").',
       ),
     geography_type: z
       .union([z.literal(''), z.enum(GEOGRAPHY_TYPES).describe('Geography type to discover.')])
@@ -30,6 +34,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
       .describe(
         'Limit to state, county, cd, place, cbsa, or tribal; omit or leave blank to search all six.',
       ),
+    as_of_date: areaFilingDateInput,
     limit: page.input,
     offset: z
       .number()
@@ -73,6 +78,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
     const { limit, notice } = page.apply(input.limit, ctx);
     const result = await getOpenDataService().searchGeographies(
       {
+        ...(input.as_of_date !== LATEST_AREA_FILING_DATE && { asOfDate: input.as_of_date }),
         name: input.name,
         ...(input.geography_type && { geographyType: input.geography_type }),
         limit,
@@ -84,7 +90,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
       const guidance =
         input.offset > 0
           ? 'No matches on this page. The offset may be past the end; restart at offset 0 or shorten the name fragment.'
-          : 'No geographies matched. Try a shorter name fragment or remove geography_type.';
+          : 'No geographies matched. Try a shorter name fragment, remove geography_type, or check as_of_date.';
       ctx.enrich.notice(notice ? `${notice} ${guidance}` : guidance);
     } else if (result.nextOffset !== undefined) {
       const guidance = `This page reached limit ${limit}; more matches remain. Repeat with offset=${result.nextOffset}.`;
@@ -100,7 +106,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
       ...result,
       count: result.geographies.length,
       offset: input.offset,
-      dataVintage: '2021',
+      dataVintage: input.as_of_date.slice(0, 4),
     };
   },
   format: (result) => [

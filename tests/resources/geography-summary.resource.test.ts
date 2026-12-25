@@ -178,17 +178,39 @@ describe('geographySummaryResource', () => {
       ).rejects.toThrow(/not all digits/);
     });
 
-    it('returns not-found with a recovery hint for a nonexistent GEOID', async () => {
+    it('returns not-found naming 2021-06-30, cross-filing changes, fcc_search_geographies, and fcc_get_coverage_summary without format blame', async () => {
       mockGetAreaSegments.mockResolvedValue([]);
       mockGetGeographyName.mockResolvedValue(undefined);
       const ctx = createMockContext();
       await expect(
-        geographySummaryResource.handler({ type: 'state', id: '99' }, ctx),
+        geographySummaryResource.handler({ type: 'county', id: '02261' }, ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.NotFound,
-        message: expect.stringContaining('99'),
-        data: { recovery: { hint: expect.stringMatching(/\w+/) } },
+        message: expect.stringContaining('2021-06-30'),
+        data: {
+          recovery: {
+            hint: expect.stringContaining('fcc_search_geographies'),
+          },
+        },
       });
+      let caught: unknown;
+      try {
+        await geographySummaryResource.handler({ type: 'county', id: '02261' }, ctx);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const { message, data } = caught as {
+        message: string;
+        data?: { recovery?: { hint?: string } };
+      };
+      const hint = data?.recovery?.hint ?? '';
+      expect(message).toContain('2021-06-30');
+      expect(message).toContain('differ between Form 477 filings');
+      expect(hint).toContain('fcc_search_geographies');
+      expect(hint).toContain('as_of_date="2021-06-30"');
+      expect(hint).toContain('fcc_get_coverage_summary');
+      expect(`${message} ${hint}`).not.toMatch(/format|invalid|matches no geography/i);
     });
 
     it('keeps a genuinely zero-population geography distinct from a nonexistent one', async () => {

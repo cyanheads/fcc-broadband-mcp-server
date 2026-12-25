@@ -405,6 +405,92 @@ describe('findUnderservedTool', () => {
     expect(mockGetAreaStatsByType).not.toHaveBeenCalled();
   });
 
+  it.each(['mt', 'Mt', 'MT'])(
+    'normalizes state=%s identically to uppercase MT on service call and both surfaces',
+    async (state) => {
+      const result = await runToolContract(findUnderservedTool, {
+        state,
+        geography_type: 'county',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAreaStatsByType).toHaveBeenCalledWith(
+        expect.objectContaining({ stateFipsPrefix: '30' }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({ appliedFilters: { state: 'MT' } });
+      expect(JSON.stringify(result.content)).toContain('- **State:** MT');
+    },
+  );
+
+  it('normalizes lowercase state for CBSA membership filtering', async () => {
+    mockGetAreaStatsByType.mockResolvedValue({
+      ...scan(MOCK_STATS),
+      cbsaMembership: { names: new Map([['28071', 'A metro, MT']]), unresolvedIds: [] },
+    });
+    const result = await runToolContract(findUnderservedTool, {
+      geography_type: 'cbsa',
+      state: 'mt',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockGetAreaStatsByType).toHaveBeenCalledWith(
+      expect.objectContaining({ cbsaState: 'MT' }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({ appliedFilters: { state: 'MT' } });
+  });
+
+  it.each(['zz', 'Zz'])(
+    'rejects unknown lowercase/mixed state %s with unknown_state',
+    async (state) => {
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'county',
+        state,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'unknown_state' },
+        },
+      });
+      expect(mockGetAreaStatsByType).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['m', 'USA', '12', ' MT', '   '])(
+    'rejects malformed state %j with InvalidParams',
+    async (state) => {
+      const result = await runToolContract(findUnderservedTool, { state });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockGetAreaStatsByType).not.toHaveBeenCalled();
+    },
+  );
+
+  it('treats blank state and optional enums as unset/defaults while rejecting whitespace-only', async () => {
+    const ok = await runToolContract(findUnderservedTool, {
+      state: '',
+      geography_type: '',
+      as_of_date: '',
+      speed_down: '',
+      tech_filter: '',
+      urban_rural_filter: '',
+    });
+    expect(ok.isError).toBeFalsy();
+    const [call] = mockGetAreaStatsByType.mock.calls[0]!;
+    expect(call).not.toHaveProperty('stateFipsPrefix');
+    expect(call).toMatchObject({
+      asOfDate: '2021-06-30',
+      geographyType: 'county',
+      speedDown: '25',
+      techFilter: 'acfow',
+      urbanRuralFilter: 'R',
+    });
+    expect(ok.structuredContent).not.toHaveProperty('appliedFilters.state');
+  });
+
   it('advertises no failure for filters that match no area', () => {
     // An empty match is a successful empty ranking carrying a notice. A declared
     // not-found reason would tell a client to plan for a failure no caller can
@@ -480,24 +566,33 @@ describe('findUnderservedTool', () => {
           rank: 1,
           noCoverage: 30000,
           oneProvider: 20000,
+          twoProviders: 5000,
+          threeOrMore: 1000,
           total: 56000,
           unservedPct: 53.6,
           coveragePct: 46.4,
+          competitivePct: 10.7,
         },
       ],
       offset: 0,
       geographyType: 'county',
       speedDownMbps: 25,
       urbanRuralFilter: 'R',
+      tribalFilter: 'all',
+      sortBy: 'unserved_pop',
       dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = findUnderservedTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('Name (GEOID)');
     expect(text).toContain('Hinds County, MS (28049)');
+    expect(text).toContain('2 Providers');
+    expect(text).toContain('3+ Providers');
+    expect(text).toContain('Competitive%');
+    expect(text).toContain('10.7%');
   });
 
-  it('formats output with rank, unserved, and oneProvider columns', () => {
+  it('formats output with rank, unserved, oneProvider, and competitive columns', () => {
     const output = {
       offset: 0,
       areas: [
@@ -506,15 +601,19 @@ describe('findUnderservedTool', () => {
           rank: 1,
           noCoverage: 30000,
           oneProvider: 20000,
+          twoProviders: 5000,
+          threeOrMore: 1000,
           total: 56000,
           unservedPct: 53.6,
           coveragePct: 46.4,
+          competitivePct: 10.7,
         },
       ],
-      totalFound: 1,
       geographyType: 'county',
       speedDownMbps: 25,
       urbanRuralFilter: 'R',
+      tribalFilter: 'T',
+      sortBy: 'unserved_pct',
       dataVintage: 'June 2021 (latest Form 477 snapshot served here)',
     };
     const blocks = findUnderservedTool.format!(output);
@@ -522,8 +621,13 @@ describe('findUnderservedTool', () => {
     expect(text).toContain('28049');
     expect(text).toContain('30,000');
     expect(text).toContain('20,000');
+    expect(text).toContain('5,000');
+    expect(text).toContain('1,000');
     expect(text).toContain('53.6');
+    expect(text).toContain('10.7%');
     expect(text).toContain('R');
+    expect(text).toContain('Tribal (T)');
+    expect(text).toContain('Unserved % (unserved_pct)');
     expect(text).toContain('county');
     expect(text).toContain('25');
   });
@@ -633,6 +737,349 @@ describe('findUnderservedTool', () => {
         scanRowCap: 50_000,
       });
       expect(JSON.stringify(result.structuredContent)).not.toContain('Scan row ceiling');
+    });
+  });
+
+  describe('zero-population omission (#80) and sort_by / tribal / competitive columns (#81)', () => {
+    it('omits zero-population areas at min_unserved_pop=0 and excludes them from fully-covered notice', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(
+        scan([
+          {
+            id: '60030',
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 0,
+          },
+          {
+            id: '42101',
+            noCoverage: 0,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 0,
+          },
+          {
+            id: '53001',
+            noCoverage: 0,
+            oneProvider: 1200,
+            twoProviders: 800,
+            threeOrMore: 400,
+            total: 2400,
+          },
+        ]),
+      );
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'county',
+        min_unserved_pop: 0,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        totalFound: 1,
+        areas: [
+          {
+            id: '53001',
+            rank: 1,
+            twoProviders: 800,
+            threeOrMore: 400,
+            competitivePct: 50,
+          },
+        ],
+      });
+      expect(String((result.structuredContent as { notice?: string }).notice)).toContain(
+        '1 of the 1 returned areas have no unserved population',
+      );
+    });
+
+    it('rejects tribal + state with invalid_geography_combo before unknown_state', async () => {
+      for (const state of ['AZ', 'XX']) {
+        const result = await runToolContract(findUnderservedTool, {
+          geography_type: 'tribal',
+          state,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason: 'invalid_geography_combo' },
+          },
+        });
+      }
+      expect(mockGetAreaStatsByType).not.toHaveBeenCalled();
+    });
+
+    it('ranks by unrounded unserved_pct desc, noCoverage desc, id asc', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(
+        scan([
+          {
+            id: '02188',
+            noCoverage: 7644,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 7644,
+          },
+          {
+            id: '02050',
+            noCoverage: 18437,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 18437,
+          },
+          {
+            id: '02158',
+            noCoverage: 7996,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 7996,
+          },
+          {
+            id: '13125',
+            noCoverage: 2958,
+            oneProvider: 26,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 2984,
+          },
+        ]),
+      );
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'county',
+        urban_rural_filter: 'all',
+        sort_by: 'unserved_pct',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        sortBy: 'unserved_pct',
+        tribalFilter: 'all',
+        appliedFilters: { sortBy: 'unserved_pct', tribalFilter: 'all' },
+        areas: [
+          {
+            id: '02050',
+            rank: 1,
+            unservedPct: 100,
+            twoProviders: 0,
+            threeOrMore: 0,
+            competitivePct: 0,
+          },
+          {
+            id: '02158',
+            rank: 2,
+            unservedPct: 100,
+            twoProviders: 0,
+            threeOrMore: 0,
+            competitivePct: 0,
+          },
+          {
+            id: '02188',
+            rank: 3,
+            unservedPct: 100,
+            twoProviders: 0,
+            threeOrMore: 0,
+            competitivePct: 0,
+          },
+          {
+            id: '13125',
+            rank: 4,
+            unservedPct: 99.1,
+            twoProviders: 0,
+            threeOrMore: 0,
+            competitivePct: 0,
+          },
+        ],
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('Unserved % (unserved_pct)');
+      expect(text).toContain('- **Sorted by:** unserved_pct');
+      expect(text).toContain('- **Tribal filter:** all');
+    });
+
+    it('breaks unrounded unserved_pct ties by noCoverage desc then id asc and paginates stably', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(
+        scan([
+          // Unrounded 50.04% vs 50.01% both round to 50.0%
+          {
+            id: '01001',
+            noCoverage: 5001,
+            oneProvider: 4999,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 10000,
+          },
+          {
+            id: '01002',
+            noCoverage: 5004,
+            oneProvider: 4996,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 10000,
+          },
+          // Exact 100% ties with equal noCoverage broken by id asc
+          {
+            id: '02009',
+            noCoverage: 500,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 500,
+          },
+          {
+            id: '02001',
+            noCoverage: 500,
+            oneProvider: 0,
+            twoProviders: 0,
+            threeOrMore: 0,
+            total: 500,
+          },
+          // Zero-total omitted
+          { id: '60030', noCoverage: 0, oneProvider: 0, twoProviders: 0, threeOrMore: 0, total: 0 },
+        ]),
+      );
+
+      const page1 = await runToolContract(findUnderservedTool, {
+        sort_by: 'unserved_pct',
+        min_unserved_pop: 0,
+        offset: 0,
+        limit: 2,
+      });
+      expect(page1.structuredContent).toMatchObject({
+        totalFound: 4,
+        nextOffset: 2,
+        areas: [
+          { id: '02001', rank: 1, unservedPct: 100 },
+          { id: '02009', rank: 2, unservedPct: 100 },
+        ],
+      });
+
+      const page2 = await runToolContract(findUnderservedTool, {
+        sort_by: 'unserved_pct',
+        min_unserved_pop: 0,
+        offset: 2,
+        limit: 2,
+      });
+      expect(page2.structuredContent).toMatchObject({
+        totalFound: 4,
+        areas: [
+          { id: '01002', rank: 3, unservedPct: 50 },
+          { id: '01001', rank: 4, unservedPct: 50 },
+        ],
+      });
+      expect(page2.structuredContent).not.toHaveProperty('nextOffset');
+    });
+
+    it('ranks tribal areas nationwide and accepts blank state as unset', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(
+        scan([
+          {
+            id: '5590R',
+            noCoverage: 66636,
+            oneProvider: 87037,
+            twoProviders: 46524,
+            threeOrMore: 34070,
+            total: 234267,
+          },
+          {
+            id: '2430R',
+            noCoverage: 101261,
+            oneProvider: 56172,
+            twoProviders: 2494,
+            threeOrMore: 0,
+            total: 159927,
+          },
+        ]),
+      );
+      mockGetGeographyNames.mockResolvedValue(
+        new Map([
+          ['2430R', 'Navajo Nation Reservation'],
+          ['5590R', 'Choctaw OTSA'],
+        ]),
+      );
+
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'tribal',
+        state: '',
+        urban_rural_filter: 'all',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAreaStatsByType).toHaveBeenCalledWith(
+        expect.objectContaining({
+          geographyType: 'tribal',
+          urbanRuralFilter: 'all',
+          tribalFilter: 'all',
+        }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        geographyType: 'tribal',
+        sortBy: 'unserved_pop',
+        areas: [
+          {
+            id: '2430R',
+            name: 'Navajo Nation Reservation',
+            rank: 1,
+            noCoverage: 101261,
+            oneProvider: 56172,
+            twoProviders: 2494,
+            threeOrMore: 0,
+            total: 159927,
+            competitivePct: 1.6,
+          },
+          {
+            id: '5590R',
+            name: 'Choctaw OTSA',
+            rank: 2,
+            noCoverage: 66636,
+            twoProviders: 46524,
+            threeOrMore: 34070,
+            competitivePct: 34.4,
+          },
+        ],
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('Navajo Nation Reservation (2430R)');
+      expect(text).toContain('2,494');
+      expect(text).toContain('1.6%');
+      expect(text).toContain('34.4%');
+    });
+
+    it('forwards tribal_filter and echoes it in output, trailer, and empty-result notice', async () => {
+      mockGetAreaStatsByType.mockResolvedValue(scan([]));
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'county',
+        tribal_filter: 'T',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockGetAreaStatsByType).toHaveBeenCalledWith(
+        expect.objectContaining({ tribalFilter: 'T' }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        tribalFilter: 'T',
+        appliedFilters: { tribalFilter: 'T' },
+        notice: expect.stringContaining('tribal_filter'),
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('**Tribal Filter:** Tribal (T)');
+      expect(text).toContain('- **Tribal filter:** T');
+    });
+
+    it('includes recovery guidance on invalid_geography_combo for tribal + state', async () => {
+      const result = await runToolContract(findUnderservedTool, {
+        geography_type: 'tribal',
+        state: 'az',
+      });
+      expect(result.isError).toBe(true);
+      const envelope = (
+        result.structuredContent as {
+          error?: { data?: { reason?: string; recovery?: { hint?: string } } };
+        }
+      ).error;
+      expect(envelope?.data?.reason).toBe('invalid_geography_combo');
+      expect(envelope?.data?.recovery?.hint).toMatch(/Omit state/i);
+      expect(mockGetAreaStatsByType).not.toHaveBeenCalled();
     });
   });
 });

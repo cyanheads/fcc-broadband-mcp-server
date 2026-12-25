@@ -279,6 +279,34 @@ describe('BdcApiService.listDownloads', () => {
 
       expect(page.files.map((f) => f.fileId)).toEqual(['file-wa']);
     });
+
+    it.each([
+      ['America Movil', 'file-am', 'América Móvil'],
+      ['Burke\u2019s Garden', 'file-bg', "Burke's Garden Telephone Co., Inc."],
+      ["Burke's  Garden", 'file-bg', "Burke's Garden Telephone Co., Inc."],
+      ['Winston\u2013Salem', 'file-ws', 'Winston-Salem Fiber'],
+    ])(
+      'folds accents, quotes, dashes, and whitespace in providerName %j',
+      async (providerName, expectedId, filedName) => {
+        stubBdc([
+          { ...WA_FIXED, file_id: 'file-am', provider_name: 'América Móvil' },
+          { ...WA_FIXED, file_id: 'file-bg', provider_name: "Burke's Garden Telephone Co., Inc." },
+          { ...WA_FIXED, file_id: 'file-ws', provider_name: 'Winston-Salem Fiber' },
+        ]);
+        const page = await makeService().listDownloads(
+          {
+            asOfDate: PUBLISHED_DATE,
+            dataType: 'availability',
+            providerName,
+            ...WHOLE_SET,
+          },
+          createMockContext(),
+        );
+        expect(page.files.map((f) => [f.fileId, f.providerName])).toEqual([
+          [expectedId, filedName],
+        ]);
+      },
+    );
   });
 
   describe('normalization', () => {
@@ -642,6 +670,48 @@ describe('BdcApiService.listDownloads', () => {
 
       expect(page.files).toHaveLength(0);
       expect(page.total).toBe(0);
+    });
+
+    it('treats whitespace-only providerName as unset on availability and challenge manifests', async () => {
+      const challengeFile = {
+        file_id: 'file-challenge',
+        file_name: 'bdc_challenge_J24.csv',
+        category: 'Availability Challenge',
+        download_url: 'https://broadbandmap.fcc.gov/file/bdc_challenge_J24.csv',
+        as_of_date: PUBLISHED_DATE,
+      };
+      stubBdc(
+        [WA_FIXED],
+        [
+          { as_of_date: PUBLISHED_DATE, data_type: 'availability' },
+          { as_of_date: PUBLISHED_DATE, data_type: 'challenge' },
+        ],
+      );
+      const ctx = createMockContext();
+
+      // WA_FIXED has single-word provider_name "Comcast" — whitespace-only must not filter it out
+      const avail = await makeService().listDownloads(
+        {
+          asOfDate: PUBLISHED_DATE,
+          dataType: 'availability',
+          providerName: '   ',
+          ...WHOLE_SET,
+        },
+        ctx,
+      );
+      expect(avail.files.map((f) => f.fileId)).toEqual(['file-wa']);
+
+      stubBdc([challengeFile], [{ as_of_date: PUBLISHED_DATE, data_type: 'challenge' }]);
+      const challenge = await makeService().listDownloads(
+        {
+          asOfDate: PUBLISHED_DATE,
+          dataType: 'challenge',
+          providerName: '   ',
+          ...WHOLE_SET,
+        },
+        ctx,
+      );
+      expect(challenge.files.map((f) => f.fileId)).toEqual(['file-challenge']);
     });
   });
 });

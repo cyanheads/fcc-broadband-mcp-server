@@ -178,11 +178,79 @@ describe('searchProvidersTool', () => {
     expect(mockSearchProviders).not.toHaveBeenCalled();
   });
 
-  it('preserves blank-state rejection', async () => {
-    const result = await runToolContract(searchProvidersTool, { state: '' });
+  it('treats blank state, county_fips, and market as unset while rejecting whitespace-only', async () => {
+    const result = await runToolContract(searchProvidersTool, {
+      state: '',
+      county_fips: '',
+      market: '',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockSearchProviders).toHaveBeenCalledWith({ limit: 50, offset: 0 }, expect.anything());
+    expect(result.structuredContent).toMatchObject({ appliedFilters: {} });
+    expect(JSON.stringify(result.content)).toContain('Applied Filters:** none');
+
+    for (const bad of [{ state: '   ' }, { county_fips: '   ' }, { market: '   ' }]) {
+      const invalid = await runToolContract(searchProvidersTool, bad as never);
+      expect(invalid.isError).toBe(true);
+      expect(invalid.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+    }
+  });
+
+  it.each(['mt', 'Mt', 'MT'])(
+    'normalizes state=%s to uppercase MT across service call and both surfaces',
+    async (state) => {
+      const result = await runToolContract(searchProvidersTool, { state, market: '' });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearchProviders).toHaveBeenCalledWith(
+        { state: 'MT', limit: 50, offset: 0 },
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({ appliedFilters: { state: 'MT' } });
+      expect(JSON.stringify(result.content)).toContain('State:** MT');
+    },
+  );
+
+  it.each(['zz', 'Zz'])(
+    'rejects unknown lowercase/mixed state %s with unknown_state',
+    async (state) => {
+      const result = await runToolContract(searchProvidersTool, { state });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'unknown_state' } },
+      });
+      expect(mockSearchProviders).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a county mismatched with a lowercase state using county_state_mismatch', async () => {
+    const result = await runToolContract(searchProvidersTool, {
+      state: 'wa',
+      county_fips: '06037',
+    });
     expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('"WA"'),
+        data: { reason: 'county_state_mismatch' },
+      },
+    });
     expect(mockSearchProviders).not.toHaveBeenCalled();
   });
+
+  it.each(['m', 'USA', '12', ' WA'])(
+    'rejects malformed state %j with InvalidParams',
+    async (state) => {
+      const result = await runToolContract(searchProvidersTool, { state });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(mockSearchProviders).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns providers for a name search', async () => {
     const ctx = createMockContext({ errors: searchProvidersTool.errors });
