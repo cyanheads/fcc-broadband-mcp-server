@@ -1,6 +1,6 @@
 # fcc-broadband-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 08:30:08
+Generated on: 2026-12-25 10:31:08
 
 ```text
 fcc-broadband-mcp-server/
@@ -29,6 +29,7 @@ fcc-broadband-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -173,6 +174,7 @@ fcc-broadband-mcp-server/
 │   │       │   ├── search-availability.tool.ts
 │   │       │   ├── search-geographies.tool.ts
 │   │       │   └── search-providers.tool.ts
+│   │       ├── blank-as-unset.ts
 │   │       └── page-limit.ts
 │   ├── services/
 │   │   ├── bdc-api/
@@ -191,6 +193,7 @@ fcc-broadband-mcp-server/
 │   │       │   └── stores.ts
 │   │       ├── area-filing-periods.ts
 │   │       ├── area-filters.ts
+│   │       ├── name-fold.ts
 │   │       ├── name-lookup.ts
 │   │       ├── open-data-service.ts
 │   │       └── types.ts
@@ -216,6 +219,7 @@ fcc-broadband-mcp-server/
 │   │   │   ├── geography-search.test.ts
 │   │   │   ├── mirror-helpers.test.ts
 │   │   │   ├── mirror-ingest.test.ts
+│   │   │   ├── name-fold.test.ts
 │   │   │   ├── open-data-service-shutdown.test.ts
 │   │   │   ├── open-data-service.test.ts
 │   │   │   └── provider-summary-upgrade.test.ts
@@ -224,6 +228,7 @@ fcc-broadband-mcp-server/
 │   │   ├── area-filing-periods.test.ts
 │   │   ├── bdc-deployment.test.ts
 │   │   ├── bdc-manifest-contract.test.ts
+│   │   ├── blank-as-unset.test.ts
 │   │   ├── compare-areas.tool.test.ts
 │   │   ├── find-underserved.tool.test.ts
 │   │   ├── geocode-backend-contract.test.ts
@@ -265,6 +270,7 @@ fcc-broadband-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
