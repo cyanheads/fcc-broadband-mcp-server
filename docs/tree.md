@@ -1,6 +1,6 @@
 # fcc-broadband-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 04:14:45
+Generated on: 2026-12-29 04:44:07
 
 ```text
 fcc-broadband-mcp-server/
@@ -32,6 +32,7 @@ fcc-broadband-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

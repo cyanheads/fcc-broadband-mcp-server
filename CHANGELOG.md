@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-28
+
+Look up fixed broadband offerings in a local BDC snapshot and compare block filings across ten Form 477 dates.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Historical provider profiles, ten-filing coverage history, multi-block availability lookups, tribal and segment ranking filters, and search reliability fixes.
