@@ -7,6 +7,7 @@ export { compareAreasTool } from './compare-areas.tool.js';
 export { findUnderservedTool } from './find-underserved.tool.js';
 export { geocodeBlockTool } from './geocode-block.tool.js';
 export { getCoverageSummaryTool } from './get-coverage-summary.tool.js';
+export { getCurrentAvailabilityTool } from './get-current-availability.tool.js';
 export { getProviderTool } from './get-provider.tool.js';
 export { listDownloadsTool } from './list-downloads.tool.js';
 export { listFilingPeriodsTool } from './list-filing-periods.tool.js';
@@ -18,6 +19,7 @@ import { compareAreasTool } from './compare-areas.tool.js';
 import { findUnderservedTool } from './find-underserved.tool.js';
 import { geocodeBlockTool } from './geocode-block.tool.js';
 import { getCoverageSummaryTool } from './get-coverage-summary.tool.js';
+import { getCurrentAvailabilityTool } from './get-current-availability.tool.js';
 import { getProviderTool } from './get-provider.tool.js';
 import { listDownloadsTool } from './list-downloads.tool.js';
 import { listFilingPeriodsTool } from './list-filing-periods.tool.js';
@@ -36,4 +38,5 @@ export const allToolDefinitions = [
   findUnderservedTool,
   listFilingPeriodsTool,
   listDownloadsTool,
+  getCurrentAvailabilityTool,
 ] as const;

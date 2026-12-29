@@ -255,8 +255,7 @@ export interface AreaSegment {
 
 /**
  * One holding company's complete national footprint — every state it filed
- * deployments in and every technology code it deployed, across the whole
- * Form 477 corpus rather than whatever rows a search window happened to read.
+ * deployments in and every technology code it deployed nationwide.
  * Both lists are sorted; a company with no deployment rows has two empty ones.
  */
 export interface ProviderFootprint {
@@ -275,9 +274,7 @@ export interface ProviderSearchFilters {
 
 /**
  * Normalized provider record for fcc_search_providers. `statesServed` and
- * `techCodes` are the company's whole national footprint, resolved per company
- * — never the subset a bounded search window happened to expose, and never
- * narrowed to the search's own state or technology filter.
+ * `techCodes` describe its national footprint regardless of the search filters.
  */
 export interface ProviderRecord {
   hoconum: string;
@@ -286,26 +283,11 @@ export interface ProviderRecord {
   techCodes: string[];
 }
 
-/**
- * Result of a provider search. `scanTruncated` says whether the raw row read
- * behind `providers` reached the end of the upstream match: when it is true the
- * search saw only the rows that fit under `scanRowCap`, so `providers` is a
- * sample of the holding companies matching the query and `matched` counts only
- * what that sample contained rather than the true number of matches. The sample
- * is of *which* companies come back; each one that does carries its complete
- * footprint.
- */
+/** Distinct matching holding companies before paging and the requested page. */
 export interface ProviderSearchResult {
-  /**
-   * Distinct holding companies the scan found, before offset/limit trimmed the
-   * returned list. The true match count only when `scanTruncated` is false.
-   */
   matched: number;
   providers: ProviderRecord[];
-  scanRowCap: number;
-  scanTruncated: boolean;
 }
-
 /**
  * Every technology code the Form 477 deployment table emits, in the order the
  * dataset's own `techcode` column definition lists them. Single source for the

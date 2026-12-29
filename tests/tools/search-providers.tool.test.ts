@@ -4,10 +4,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchProvidersTool } from '@/mcp-server/tools/definitions/search-providers.tool.js';
 import type { ProviderRecord, ProviderSearchResult } from '@/services/open-data/types.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockSearchProviders = vi.fn();
 
@@ -24,16 +25,9 @@ const MOCK_PROVIDERS: ProviderRecord[] = [
   },
 ];
 
-/** A complete scan returning `providers` — the shape the mirror path produces. */
 function completeScan(providers: ProviderRecord[] = MOCK_PROVIDERS): ProviderSearchResult {
-  return { matched: providers.length, providers, scanRowCap: 500, scanTruncated: false };
+  return { matched: providers.length, providers };
 }
-
-/** A live scan that filled its window, so `providers` is a sample of the match. */
-function sampledScan(providers: ProviderRecord[] = MOCK_PROVIDERS): ProviderSearchResult {
-  return { matched: providers.length, providers, scanRowCap: 1_000, scanTruncated: true };
-}
-
 describe('searchProvidersTool', () => {
   it('rejects unknown states with recovery on both surfaces before service I/O', async () => {
     const result = await runToolContract(searchProvidersTool, { state: 'ZZ' });
@@ -53,8 +47,7 @@ describe('searchProvidersTool', () => {
     expect(JSON.stringify(result.content)).not.toContain('Name search');
   });
 
-  it('reports county and market scope and the live cap on both surfaces', async () => {
-    mockSearchProviders.mockResolvedValue(sampledScan());
+  it('reports county and market scope and the exact count on both surfaces', async () => {
     const result = await runToolContract(searchProvidersTool, {
       county_fips: '28115',
       state: 'MS',
@@ -73,17 +66,13 @@ describe('searchProvidersTool', () => {
       expect.anything(),
     );
     expect(result.structuredContent).toMatchObject({
-      scanTruncated: true,
+      totalCount: 1,
       appliedFilters: { countyFips: '28115', state: 'MS', market: 'consumer', techFilter: ['50'] },
     });
-    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(result.structuredContent).not.toHaveProperty('scanTruncated');
+    expect(result.structuredContent).not.toHaveProperty('scanRowCap');
     const content = JSON.stringify(result.content);
-    for (const fragment of [
-      '28115',
-      'consumer',
-      'Upstream scan truncated',
-      'at least one matching block',
-    ]) {
+    for (const fragment of ['28115', 'consumer', 'at least one matching block']) {
       expect(content).toContain(fragment);
     }
   });
@@ -127,13 +116,12 @@ describe('searchProvidersTool', () => {
     expect(JSON.stringify(end.content)).not.toContain('No providers matched');
   });
 
-  it('reports a clamped limit alongside the live sample disclosure without continuation', async () => {
-    mockSearchProviders.mockResolvedValue(sampledScan());
+  it('reports a clamped limit without continuation when all matches fit', async () => {
     const result = await runToolContract(searchProvidersTool, { limit: 201, tech_filter: [] });
     expect(mockSearchProviders).toHaveBeenCalledWith({ limit: 200, offset: 0 }, expect.anything());
     const notice = (result.structuredContent as { notice: string }).notice;
     expect(notice).toContain('Requested limit 201 exceeds the page cap of 200');
-    expect(notice).toContain('the upstream sample may differ between calls');
+    expect(result.structuredContent).toMatchObject({ totalCount: 1 });
     expect(JSON.stringify(result.content)).toContain(notice);
     expect(result.structuredContent).not.toHaveProperty('nextOffset');
   });
@@ -346,7 +334,7 @@ describe('searchProvidersTool', () => {
     );
   });
 
-  describe('sample disclosure', () => {
+  describe('complete results', () => {
     it('reports the match count when the scan read every matching row', async () => {
       const ctx = createMockContext({ errors: searchProvidersTool.errors });
       await searchProvidersTool.handler(searchProvidersTool.input.parse({ state: 'WA' }), ctx);
@@ -357,37 +345,7 @@ describe('searchProvidersTool', () => {
       expect(enrichment.scanRowCap).toBeUndefined();
     });
 
-    it('withholds the match count and flags the scan when the window filled', async () => {
-      mockSearchProviders.mockResolvedValue(sampledScan());
-      const ctx = createMockContext({ errors: searchProvidersTool.errors });
-      await searchProvidersTool.handler(searchProvidersTool.input.parse({ state: 'WA' }), ctx);
-
-      const enrichment = getEnrichment(ctx);
-      // A count taken from a partial scan is not the match count.
-      expect(enrichment.totalCount).toBeUndefined();
-      expect(enrichment.scanTruncated).toBe(true);
-      expect(enrichment.scanRowCap).toBe(1_000);
-      expect(enrichment.notice).toContain('sample');
-      expect(enrichment.notice).toContain('1,000');
-      expect(enrichment.notice).toContain('FCC_MIRROR_ENABLED');
-    });
-
-    it('scopes the sample to which companies came back, not what each one reports', async () => {
-      mockSearchProviders.mockResolvedValue(sampledScan());
-      const ctx = createMockContext({ errors: searchProvidersTool.errors });
-      await searchProvidersTool.handler(searchProvidersTool.input.parse({ state: 'WA' }), ctx);
-
-      /*
-       * One account of what is and is not complete: the notice that calls the
-       * list a sample has to say the per-provider detail is not one, or a reader
-       * carries the caveat onto fields it does not cover.
-       */
-      const notice = getEnrichment(ctx).notice as string;
-      expect(notice).toContain('complete national states and technologies');
-      expect(notice).toContain('missing is companies, not detail');
-    });
-
-    it('settles every per-provider field as either whole-company or window-scoped', () => {
+    it('describes national footprints and the matched filing name', () => {
       const provider = searchProvidersTool.output.shape.providers.element;
       const described = (key: 'holdingCompanyName' | 'statesServed' | 'techCodes'): string =>
         provider.shape[key].description ?? '';
@@ -406,7 +364,7 @@ describe('searchProvidersTool', () => {
       expect(described('holdingCompanyName')).toContain('more than one name');
     });
 
-    it('discloses the cap and the sample together when both apply', async () => {
+    it('discloses the page cap alongside the complete count', async () => {
       const providers = Array.from({ length: 5 }, (_, i) => ({
         hoconum: `13000${i}`,
         holdingCompanyName: `Provider ${i}`,
@@ -416,8 +374,6 @@ describe('searchProvidersTool', () => {
       mockSearchProviders.mockResolvedValue({
         matched: 461,
         providers,
-        scanRowCap: 1_000,
-        scanTruncated: true,
       });
       const ctx = createMockContext({ errors: searchProvidersTool.errors });
       await searchProvidersTool.handler(
@@ -430,7 +386,7 @@ describe('searchProvidersTool', () => {
       expect(enrichment.shown).toBe(5);
       expect(enrichment.cap).toBe(5);
       expect(enrichment.notice).toContain('Showing 5 of the 461');
-      expect(enrichment.notice).toContain('sample');
+      expect(enrichment.totalCount).toBe(461);
     });
 
     it('does not flag truncation when the matches fit inside the limit', async () => {
@@ -446,13 +402,23 @@ describe('searchProvidersTool', () => {
       expect(enrichment.notice).toBeUndefined();
     });
 
-    it('renders the sample disclosure into content[] via the enrichment trailer', () => {
-      const trailer = searchProvidersTool.enrichmentTrailer;
-      expect(trailer?.scanTruncated?.label).toBe('Upstream scan truncated');
-      expect(trailer?.scanRowCap?.render?.(1_000)).toBe('**Scan row ceiling:** 1,000');
+    it('retains optional legacy schema fields without emitting them', async () => {
+      const schema = searchProvidersTool.enrichment;
+      expect(schema?.scanRowCap.isOptional()).toBe(true);
+      expect(schema?.scanTruncated.isOptional()).toBe(true);
+      mockSearchProviders.mockResolvedValue(completeScan([]));
+      const result = await runToolContract(searchProvidersTool, { name_search: 'fronteir' });
+      expect(result.structuredContent).toMatchObject({
+        providers: [],
+        totalCount: 0,
+        totalFound: 0,
+      });
+      const content = JSON.stringify(result.content);
+      expect(content).toContain('fronteir');
+      expect(content).toContain('Try a shorter name fragment');
+      expect(content).not.toContain('sample');
     });
   });
-
   it('formats output with hoconum and provider names', () => {
     const output = {
       offset: 0,
@@ -469,19 +435,9 @@ describe('searchProvidersTool', () => {
     expect(text).toContain('Returned:** 1');
   });
 
-  it('declares the non-retryable live_search_timeout contract entry', () => {
-    const entry = searchProvidersTool.errors?.find((e) => e.reason === 'live_search_timeout');
-    expect(entry).toBeDefined();
-    expect(entry?.code).toBe(JsonRpcErrorCode.Timeout);
-    expect(entry?.retryable).toBe(false);
-    expect(entry?.recovery).toContain('FCC_MIRROR_ENABLED');
-    // Narrowing the input does not decide whether the query completes (issue #18).
-    expect(entry?.recovery).not.toContain('state filter');
-    // OpenDataService raises it, not the handler — the marker is what keeps the
-    // unthrown-reason lint from reading the entry as dead.
-    expect(entry?.thrownBy).toBe('service');
+  it('declares no deployment timeout for a local search', () => {
+    expect(searchProvidersTool.errors?.map((e) => e.code)).not.toContain(JsonRpcErrorCode.Timeout);
   });
-
   it('advertises no failure for a search that matches nothing', () => {
     // An empty match is a successful empty result carrying a notice. A declared
     // not-found reason would tell a client to plan for a failure no caller can

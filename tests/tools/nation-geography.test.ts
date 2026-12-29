@@ -4,11 +4,12 @@
  */
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { geographySummaryResource } from '@/mcp-server/resources/definitions/geography-summary.resource.js';
 import { getCoverageSummaryTool } from '@/mcp-server/tools/definitions/get-coverage-summary.tool.js';
 import { initOpenDataService } from '@/services/open-data/open-data-service.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const areaRows = [
   {
@@ -38,11 +39,11 @@ describe('national geography name', () => {
     fetchWithUnavailableLookup();
     const canonical = await geographySummaryResource.handler(
       { type: 'nation', id: '0' },
-      createMockContext(),
+      createMockContext({ errors: geographySummaryResource.errors }),
     );
     const alias = await geographySummaryResource.handler(
       { type: 'nation', id: '53' },
-      createMockContext(),
+      createMockContext({ errors: geographySummaryResource.errors }),
     );
     expect(alias).toEqual({ ...canonical, notice: expect.stringContaining('"53"') });
   });
@@ -96,9 +97,11 @@ describe('national geography name', () => {
     const fetchMock = fetchWithUnavailableLookup();
     const result = await geographySummaryResource.handler(
       { type: 'nation', id: '0' },
-      createMockContext(),
+      createMockContext({ errors: geographySummaryResource.errors }),
     );
     expect(geographySummaryResource.output!.parse(result)).toMatchObject({
+      techFilter: 'acfosw',
+      speedDownMbps: 25,
       geography: { type: 'nation', id: '0', name: 'United States' },
       population: { total: 200 },
       coveragePct: 95,
@@ -121,7 +124,7 @@ describe('national geography name', () => {
     expect(JSON.stringify(tool.content)).toContain('unavailable');
     const resource = await geographySummaryResource.handler(
       { type: 'state', id: '53' },
-      createMockContext(),
+      createMockContext({ errors: geographySummaryResource.errors }),
     );
     expect(resource.geography).toEqual({ type: 'state', id: '53' });
     expect(resource.notice).toContain('unavailable');

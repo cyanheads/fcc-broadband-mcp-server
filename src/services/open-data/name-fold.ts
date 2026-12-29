@@ -33,6 +33,7 @@ export function foldSearchName(value: string): string {
     .replace(CURLY_QUOTES, "'")
     .replace(DASH_VARIANTS, '-')
     .replace(WHITESPACE_RUN, ' ')
+    .replace(COMBINING_MARKS, '')
     .normalize('NFD')
     .replace(COMBINING_MARKS, '')
     .toUpperCase()

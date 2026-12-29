@@ -38,7 +38,7 @@ describe('providersListResource', () => {
 
   describe('paging', () => {
     it('returns the first page with names, the directory total, and a next offset', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('0'), ctx);
 
       expect(result.providers).toEqual([
@@ -51,16 +51,22 @@ describe('providersListResource', () => {
       expect(result.total).toBe(2223);
       expect(result.nextOffset).toBe(3);
       expect(result.notice).toContain('national all-technology population');
-      expect(result.notice).toContain('full mirror');
+      expect(result.notice).toContain('deployment filings only, use fcc_search_providers.');
+      expect(result.notice).not.toContain('full mirror');
       expect(result.notice).toContain('1–3 of 2223');
       expect(result.notice).toContain('fcc-broadband://providers/list/3');
     });
 
     it('asks the service for a bounded page at the requested offset', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('100'), ctx);
 
-      expect(mockListProviders).toHaveBeenCalledWith({ limit: result.pageSize, offset: 100 }, ctx);
+      expect(mockListProviders).toHaveBeenCalledWith(
+        { limit: result.pageSize, offset: 100 },
+        expect.objectContaining({ requestId: ctx.requestId, signal: expect.any(AbortSignal) }),
+      );
+      expect(mockListProviders.mock.calls[0]![1].signal.aborted).toBe(true);
+      expect(ctx.signal.aborted).toBe(false);
       expect(result.pageSize).toBeGreaterThan(0);
       expect(result.offset).toBe(100);
       expect(result.nextOffset).toBe(103);
@@ -68,7 +74,7 @@ describe('providersListResource', () => {
     });
 
     it('resolves names only for the hoconums on the page', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       await providersListResource.handler(params('0'), ctx);
 
       expect(mockGetProviderNames).toHaveBeenCalledWith(
@@ -80,7 +86,7 @@ describe('providersListResource', () => {
 
     it('omits nextOffset on the last page', async () => {
       mockListProviders.mockResolvedValue({ providers: PAGE, total: 3 });
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('0'), ctx);
 
       expect(result.nextOffset).toBeUndefined();
@@ -89,7 +95,7 @@ describe('providersListResource', () => {
 
     it('omits nextOffset on a page that exactly exhausts the directory', async () => {
       mockListProviders.mockResolvedValue({ providers: PAGE, total: 103 });
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('100'), ctx);
 
       expect(result.nextOffset).toBeUndefined();
@@ -100,7 +106,7 @@ describe('providersListResource', () => {
   describe('boundaries', () => {
     it('distinguishes an exhausted page from an empty directory', async () => {
       mockListProviders.mockResolvedValue({ providers: [], total: 2223 });
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('5000'), ctx);
 
       expect(result.providers).toEqual([]);
@@ -114,7 +120,7 @@ describe('providersListResource', () => {
 
     it('reports an empty directory as empty rather than exhausted', async () => {
       mockListProviders.mockResolvedValue({ providers: [], total: 0 });
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('0'), ctx);
 
       expect(result.count).toBe(0);
@@ -136,7 +142,10 @@ describe('providersListResource', () => {
         unavailableIds.add('130152');
         return new Map([['130317', 'Comcast Corporation']]);
       });
-      const result = await providersListResource.handler(params('0'), createMockContext());
+      const result = await providersListResource.handler(
+        params('0'),
+        createMockContext({ errors: providersListResource.errors }),
+      );
       expect(result.providers).toMatchObject([
         { hoconum: '130152' },
         { hoconum: '130317', holdingCompanyName: 'Comcast Corporation' },
@@ -149,7 +158,7 @@ describe('providersListResource', () => {
     });
     it('omits holdingCompanyName for a hoconum the lookup could not resolve', async () => {
       mockGetProviderNames.mockResolvedValue(new Map([['130317', 'Comcast Corporation']]));
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('0'), ctx);
 
       expect(result.providers[0]).toEqual({ hoconum: '130152' });
@@ -161,7 +170,7 @@ describe('providersListResource', () => {
     });
 
     it('says nothing about unresolved names when every name resolved', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: providersListResource.errors });
       const result = await providersListResource.handler(params('0'), ctx);
 
       expect(result.notice).not.toContain('holdingCompanyName');
@@ -169,13 +178,13 @@ describe('providersListResource', () => {
   });
 
   it('points at the name-resolution tool on every page', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: providersListResource.errors });
     const result = await providersListResource.handler(params('0'), ctx);
     expect(result.notice).toContain('fcc_search_providers');
   });
 
   it('includes dataVintage in output', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: providersListResource.errors });
     const result = await providersListResource.handler(params('0'), ctx);
     expect(result.dataVintage).toContain('2021');
   });
@@ -191,14 +200,14 @@ describe('providersListResource', () => {
 
   it('propagates service errors', async () => {
     mockListProviders.mockRejectedValue(new Error('upstream unavailable'));
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: providersListResource.errors });
     await expect(providersListResource.handler(params('0'), ctx)).rejects.toThrow(
       'upstream unavailable',
     );
   });
 
   it('does not expose environment variable names in output', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: providersListResource.errors });
     const result = await providersListResource.handler(params('0'), ctx);
     const serialized = JSON.stringify(result);
     expect(serialized).not.toMatch(/API_KEY/i);
@@ -207,7 +216,7 @@ describe('providersListResource', () => {
   });
 
   it('returns hoconum values as strings', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: providersListResource.errors });
     const result = await providersListResource.handler(params('0'), ctx);
     for (const p of result.providers) {
       expect(typeof p.hoconum).toBe('string');

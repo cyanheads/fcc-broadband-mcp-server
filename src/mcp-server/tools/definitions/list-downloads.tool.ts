@@ -11,6 +11,7 @@ import {
   BDC_DATA_TYPES,
   CHALLENGE_CATEGORIES,
 } from '@/services/bdc-api/types.js';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import { blankAsUnset } from '../blank-as-unset.js';
 import { pageLimit } from '../page-limit.js';
 
@@ -182,6 +183,13 @@ export const listDownloadsTool = tool(TOOL_NAME, {
 
   errors: [
     {
+      reason: 'fcc_bdc_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC BDC reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC BDC is available.',
+    },
+    {
       reason: 'credentials_required',
       code: JsonRpcErrorCode.Unauthorized,
       thrownBy: 'service',
@@ -219,6 +227,9 @@ export const listDownloadsTool = tool(TOOL_NAME, {
     });
 
     const service = getBdcApiService();
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail('fcc_bdc_timeout', 'FCC BDC reads exceeded their shared 48 second deadline.'),
+    );
     const { files, total } = await service.listDownloads(
       {
         asOfDate: input.as_of_date,
@@ -230,7 +241,7 @@ export const listDownloadsTool = tool(TOOL_NAME, {
         limit,
         offset: input.offset,
       },
-      ctx,
+      requestCtx,
     );
 
     ctx.log.info('fcc_list_downloads succeeded', {

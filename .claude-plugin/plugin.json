@@ -81,8 +81,8 @@
     },
     "FCC_MIRROR_PATH": {
       "type": "string",
-      "title": "Form 477 Mirror Directory",
-      "description": "Directory holding the Form 477 mirror SQLite files. Default: data/fcc-mirror.",
+      "title": "FCC Data Directory",
+      "description": "Directory for the Form 477 mirror and independent fixed BDC SQLite index. Default: data/fcc-mirror.",
       "default": ""
     }
   }

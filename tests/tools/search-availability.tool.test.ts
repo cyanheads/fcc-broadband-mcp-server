@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchAvailabilityTool } from '@/mcp-server/tools/definitions/search-availability.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockGetDeploymentByBlock = vi.fn();
 
@@ -34,6 +35,39 @@ describe('searchAvailabilityTool', () => {
     mockGetDeploymentByBlock.mockResolvedValue([MOCK_PROVIDER]);
   });
 
+  it.each([undefined, '', '2021-06-30', '2018-12-31'])(
+    'selects the filing for as_of_date=%s on both surfaces',
+    async (as_of_date) => {
+      const result = await runToolContract(searchAvailabilityTool, {
+        block_fips: '530330081021016',
+        ...(as_of_date !== undefined && { as_of_date }),
+      });
+      const asOfDate = as_of_date || '2021-06-30';
+      expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
+        '530330081021016',
+        expect.objectContaining({ asOfDate }),
+        expect.anything(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        appliedFilters: { asOfDate },
+        dataVintage:
+          asOfDate === '2021-06-30'
+            ? 'June 2021 (latest Form 477 snapshot served here)'
+            : '2018-12-31',
+      });
+      expect(JSON.stringify(result.content)).toContain(asOfDate);
+    },
+  );
+  it('rejects unsupported filings before reading deployments', async () => {
+    const result = await runToolContract(searchAvailabilityTool, {
+      block_fips: '530330081021016',
+      as_of_date: '2022-06-30',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(mockGetDeploymentByBlock).not.toHaveBeenCalled();
+  });
   it('returns providers for a valid block FIPS', async () => {
     const ctx = createMockContext({ errors: searchAvailabilityTool.errors });
     const input = searchAvailabilityTool.input.parse({ block_fips: '530330081021016' });
@@ -45,6 +79,7 @@ describe('searchAvailabilityTool', () => {
     expect(result.totalProviders).toBe(1);
     // enrichment
     const enrichment = getEnrichment(ctx);
+    expect(result.dataVintage).toBe('June 2021 (latest Form 477 snapshot served here)');
     expect(enrichment.appliedFilters).toBeDefined();
     expect(enrichment.notice).toBeUndefined();
   });
@@ -200,7 +235,7 @@ describe('searchAvailabilityTool', () => {
 
   it('renders the unfiltered and empty-filtered outcomes through both surfaces', async () => {
     const normal = await runToolContract(searchAvailabilityTool, { block_fips: '530330081021016' });
-    expect(JSON.stringify(normal.content)).toContain('Applied Filters:** none');
+    expect(JSON.stringify(normal.content)).toContain('Filing date:** 2021-06-30');
     mockGetDeploymentByBlock.mockResolvedValue([]);
     const empty = await runToolContract(searchAvailabilityTool, {
       block_fips: '530330081021016',
@@ -222,7 +257,7 @@ describe('searchAvailabilityTool', () => {
     expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
       '530330081021016',
       expect.objectContaining({ techCodes: ['50'], minSpeedDown: 100, consumer: true }),
-      ctx,
+      expect.objectContaining({ requestId: ctx.requestId, signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -367,7 +402,7 @@ describe('searchAvailabilityTool', () => {
       expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
         '530330081002024',
         expect.objectContaining({ techCodes: ['30'] }),
-        ctx,
+        expect.objectContaining({ requestId: ctx.requestId, signal: expect.any(AbortSignal) }),
       );
       expect(result.providers[0]!.techLabel).toBe('Other copper wireline');
     });
@@ -515,6 +550,7 @@ describe('searchAvailabilityTool', () => {
       // Include duplicates to verify first-occurrence deduplication in request order
       const result = await runToolContract(searchAvailabilityTool, {
         block_fips: [b2, b1, b2, missing, b3, b1],
+        as_of_date: '2018-12-31',
       });
       expect(result.isError).not.toBe(true);
       expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
@@ -543,6 +579,7 @@ describe('searchAvailabilityTool', () => {
         ],
       });
       expect(sc.notice).toContain(missing);
+      expect(sc.notice).toContain('2018-12-31');
 
       const rendered = JSON.stringify(result.content);
       expect(rendered).toContain('4 Census Blocks');
@@ -592,8 +629,10 @@ describe('searchAvailabilityTool', () => {
       mockGetDeploymentByBlock.mockResolvedValue([]);
       const result = await runToolContract(searchAvailabilityTool, {
         block_fips: ['999999999999998', '999999999999999'],
+        as_of_date: '2018-12-31',
       });
       expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain('2018-12-31');
       expect(result.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.NotFound,
@@ -610,6 +649,7 @@ describe('searchAvailabilityTool', () => {
       mockGetDeploymentByBlock.mockResolvedValueOnce([]);
       const result = await runToolContract(searchAvailabilityTool, {
         block_fips: blocks105,
+        as_of_date: '2018-12-31',
       });
       expect(result.isError).not.toBe(true);
       const sc = result.structuredContent as Record<string, unknown>;
@@ -619,6 +659,7 @@ describe('searchAvailabilityTool', () => {
       expect(sc.remainingBlocks).toEqual(blocks105.slice(100));
       expect(sc.notice).toContain('remainingBlocks');
       expect(sc.notice).not.toContain('independent of active filters');
+      expect(sc.notice).toContain('as_of_date=2018-12-31');
 
       const rendered = JSON.stringify(result.content);
       expect(rendered).toContain('Remaining Blocks (5)');

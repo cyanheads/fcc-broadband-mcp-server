@@ -13,7 +13,12 @@ import {
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { defaultIsTransient, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  defaultIsTransient,
+  httpErrorFromResponse,
+  sanitization,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import type { BlockLocation, GeoApiBlockResponse } from './types.js';
 
 const BASE_URL = 'https://geo.fcc.gov/api/census';
@@ -21,14 +26,6 @@ const TIMEOUT_MS = 15_000;
 const RETRY_DEADLINE_MS = 35_000;
 const BLOCK_FIPS_RE = /^\d{15}$/;
 const HTML_BODY_RE = /^\s*<(!DOCTYPE\s+html|html[\s>])/i;
-
-/**
- * Census vintage requested from the Area API. The API defaults to 2020, but the
- * Form 477 deployment dataset every availability query reads is keyed by 2010
- * blocks — an unpinned request returns a block ID that matches no deployment
- * row. Pinned here so a geocoded block feeds fcc_search_availability directly.
- */
-const CENSUS_YEAR = '2010';
 
 const BackendFaultSchema = z.object({
   statusMessage: z.object({
@@ -45,7 +42,7 @@ function geoTimeoutError(cause?: unknown, retryAttempts?: number): McpError {
       reason: 'geo_timeout',
       retryable: true,
       recovery: {
-        hint: 'Retry these coordinates later; the FCC Geo API timed out.',
+        hint: 'Retry these coordinates later or resubmit the address. The FCC Geo API timed out.',
       },
       ...(retryAttempts !== undefined && { retryAttempts }),
     },
@@ -84,8 +81,37 @@ export class GeoApiService {
     readonly storage: StorageService,
   ) {}
 
+  /** Form 477 requires a 2010 result. The independent BDC lookup can fail without losing it. */
+  async findBlocks(latitude: number, longitude: number, ctx: Context) {
+    const group = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, group.signal]);
+    const historical = this.findBlock(latitude, longitude, ctx, '2010', signal).then((result) => {
+      if (!result) group.abort();
+      return result;
+    });
+    const current = this.findBlock(latitude, longitude, ctx, '2020', signal).catch((error) => {
+      ctx.signal.throwIfAborted();
+      if (group.signal.aborted) return null;
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      if (error instanceof McpError) return null;
+      throw error;
+    });
+    try {
+      const [primary, bdc] = await Promise.all([historical, current]);
+      ctx.signal.throwIfAborted();
+      if (!primary) return null;
+      return {
+        ...primary,
+        ...(bdc && { blockFips2020: bdc.blockFips }),
+        ...(bdc?.boundaryBlocks && { boundaryBlocks2020: bdc.boundaryBlocks }),
+      };
+    } finally {
+      group.abort();
+    }
+  }
+
   /**
-   * Converts a lat/lon coordinate to a {@link CENSUS_YEAR} census block FIPS and
+   * Converts a lat/lon coordinate to a census block FIPS and
    * geographic identifiers. Returns null when no block exists at the given
    * coordinates (over water, outside US coverage).
    */
@@ -93,11 +119,13 @@ export class GeoApiService {
     latitude: number,
     longitude: number,
     ctx: Context,
+    censusYear: '2010' | '2020' = '2010',
+    requestSignal = ctx.signal,
   ): Promise<BlockLocation | null> {
     try {
       return await withRetry(
         async ({ signal: retrySignal, remainingMs }) => {
-          const url = `${BASE_URL}/block/find?latitude=${latitude}&longitude=${longitude}&censusYear=${CENSUS_YEAR}&showall=true&format=json`;
+          const url = `${BASE_URL}/block/find?latitude=${latitude}&longitude=${longitude}&censusYear=${censusYear}&showall=true&format=json`;
           const controller = new AbortController();
           const attemptTimeoutMs = Math.min(TIMEOUT_MS, remainingMs);
           const timeoutReason = new DOMException(
@@ -109,7 +137,7 @@ export class GeoApiService {
 
           let text: string;
           try {
-            ctx.signal?.throwIfAborted();
+            requestSignal.throwIfAborted();
             signal.throwIfAborted();
             const response = await fetch(url, { signal });
             if (!response.ok) {
@@ -127,7 +155,7 @@ export class GeoApiService {
                     {
                       reason: 'geo_backend_unavailable',
                       recovery: {
-                        hint: 'Retry these coordinates later; the FCC Geo API backend is temporarily unavailable.',
+                        hint: 'Retry these coordinates later or resubmit the address. The FCC Geo API backend is temporarily unavailable.',
                       },
                     },
                     { cause: error },
@@ -140,11 +168,22 @@ export class GeoApiService {
             text = await response.text();
             signal.throwIfAborted();
           } catch (error) {
-            ctx.signal?.throwIfAborted();
+            requestSignal.throwIfAborted();
             // A terminal HTTP status (e.g., 400 parameter error) still applies if reading
             // its diagnostic body timed out; only transient failures convert to geo_timeout.
             if (controller.signal.aborted && defaultIsTransient(error)) {
               throw geoTimeoutError(error);
+            }
+            if (
+              error instanceof Error &&
+              error.name !== 'AbortError' &&
+              !(error instanceof McpError)
+            ) {
+              throw serviceUnavailable(
+                'FCC Geo API request failed.',
+                { retryable: true },
+                { cause: error },
+              );
             }
             throw error;
           } finally {
@@ -199,7 +238,7 @@ export class GeoApiService {
           ctx.log.debug('GeoApiService.findBlock succeeded', {
             blockFips,
             ...(boundaryBlocks && { boundaryBlockCount: boundaryBlocks.length }),
-            censusVintage: CENSUS_YEAR,
+            censusVintage: censusYear,
             countyFips,
             stateFips,
           });
@@ -207,7 +246,7 @@ export class GeoApiService {
           return {
             blockFips,
             ...(boundaryBlocks && { boundaryBlocks }),
-            censusVintage: CENSUS_YEAR,
+            censusVintage: censusYear,
             countyFips,
             countyName,
             stateFips,
@@ -219,8 +258,10 @@ export class GeoApiService {
           operation: 'GeoApiService.findBlock',
           baseDelayMs: 1000,
           deadlineMs: RETRY_DEADLINE_MS,
+          isTransient: (error) =>
+            !(error instanceof Error && error.name === 'AbortError') && defaultIsTransient(error),
           context: ctx,
-          signal: ctx.signal,
+          signal: requestSignal,
         },
       );
     } catch (error) {
@@ -243,6 +284,8 @@ export class GeoApiService {
 let _service: GeoApiService | undefined;
 
 export function initGeoApiService(config: AppConfig, storage: StorageService): void {
+  // Ambiguous street matches appear in the recovery hint and its rendered content.
+  sanitization.setSensitiveFields(['address', 'hint', 'text']);
   _service = new GeoApiService(config, storage);
 }
 

@@ -14,7 +14,7 @@ const mockFindBlock = vi.fn();
 const mockGetDeploymentByBlock = vi.fn();
 
 vi.mock('@/services/geo-api/geo-api-service.js', () => ({
-  getGeoApiService: () => ({ findBlock: mockFindBlock }),
+  getGeoApiService: () => ({ findBlocks: mockFindBlock }),
 }));
 
 vi.mock('@/services/open-data/open-data-service.js', () => ({
@@ -24,6 +24,7 @@ vi.mock('@/services/open-data/open-data-service.js', () => ({
 /** Seattle (47.6062, -122.3321) on 2010 boundaries — the block Form 477 carries. */
 const SEATTLE_BLOCK: ReturnType<typeof geocodeBlockTool.output.parse> = {
   blockFips: '530330081002024',
+  blockFips2020: '530330081021016',
   censusVintage: '2010',
   countyFips: '53033',
   countyName: 'King',
@@ -195,7 +196,7 @@ describe('geocodeBlockTool', () => {
       expect(mockGetDeploymentByBlock).toHaveBeenCalledWith(
         '530330081002024',
         expect.any(Object),
-        availabilityCtx,
+        expect.objectContaining({ ...availabilityCtx, signal: expect.any(AbortSignal) }),
       );
     });
 

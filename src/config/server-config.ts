@@ -22,7 +22,7 @@ const ServerConfigSchema = z.object({
     .optional()
     .describe('Socrata app token for FCC Open Data. Increases rate limits; not required.'),
   // Opt-in local SQLite mirror of the frozen Form 477 corpus. Off by default —
-  // when disabled, every Form 477 tool behaves exactly as before (live Socrata).
+  // the packaged provider index and the BDC snapshot are independent of this flag.
   mirrorEnabled: z
     .string()
     .trim()
@@ -35,7 +35,9 @@ const ServerConfigSchema = z.object({
     .string()
     .min(1)
     .default('data/fcc-mirror')
-    .describe('Directory holding the mirror SQLite files. Default: data/fcc-mirror.'),
+    .describe(
+      'Directory for the Form 477 mirror and independent fixed BDC SQLite index. Default: data/fcc-mirror.',
+    ),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;

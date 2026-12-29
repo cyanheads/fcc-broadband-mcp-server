@@ -5,14 +5,11 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 
-/**
- * Holding companies one page returns. Also the number of single-hoconum name
- * lookups a page issues, which is what keeps it modest: the directory is ~2.2K
- * entries, and reading it whole was the 86 KB opaque payload this replaces.
- */
 const PAGE_SIZE = 25;
 
 export const providersListResource = resource('fcc-broadband://providers/list/{offset}', {
@@ -76,10 +73,26 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
       ),
   }),
 
+  errors: [
+    {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
+  ],
+
   async handler(params, ctx) {
     const offset = parseInt(params.offset, 10);
     const service = getOpenDataService();
-    const page = await service.listProviders({ limit: PAGE_SIZE, offset }, ctx);
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
+    const page = await service.listProviders({ limit: PAGE_SIZE, offset }, requestCtx);
 
     const unavailableIds = new Set<string>();
     const names = await service.getProviderNames(
@@ -129,8 +142,7 @@ export const providersListResource = resource('fcc-broadband://providers/list/{o
       );
     }
     notices.push(
-      'To go the other way and resolve a company name to its hoconum, call fcc_search_providers rather than paging this directory.',
-      'This directory counts companies with a June 2021 national all-technology population row. To include companies with deployment filings only, use fcc_search_providers on a full mirror.',
+      'This directory counts companies with a June 2021 national all-technology population row. To look up a name or include companies with deployment filings only, use fcc_search_providers.',
     );
 
     ctx.log.info('fcc-broadband-providers-list', {

@@ -9,6 +9,12 @@ const requests = [
   ['find-underserved', 'findUnderservedTool', {}, 1000],
   ['search-geographies', 'searchGeographiesTool', { name: 'county' }, 12_500],
   ['search-providers', 'searchProvidersTool', {}, 200],
+  [
+    'get-current-availability',
+    'getCurrentAvailabilityTool',
+    { geography_type: 'county', geography_id: '54103' },
+    200,
+  ],
   ['list-downloads', 'listDownloadsTool', { as_of_date: '2024-06-30' }, 2200],
 ] as const;
 

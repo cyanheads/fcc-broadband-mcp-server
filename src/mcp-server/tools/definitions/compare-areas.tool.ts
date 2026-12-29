@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import {
   areaFilingDateInput,
   areaVintage,
@@ -227,6 +228,13 @@ export const compareAreasTool = tool('fcc_compare_areas', {
 
   errors: [
     {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
+    {
       reason: 'no_data_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'No Area Table rows exist for any of the requested geography IDs in the selected filing.',
@@ -308,10 +316,12 @@ export const compareAreasTool = tool('fcc_compare_areas', {
     });
 
     const service = getOpenDataService();
-    const requestCtx = {
-      ...ctx,
-      signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(48_000)]),
-    };
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
     const stats = await service.getAreaStatsBatch(
       {
         asOfDate: input.as_of_date,

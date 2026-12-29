@@ -43,7 +43,11 @@ describe('geographySummaryResource', () => {
   it('describes its fixed satellite-inclusive threshold and preserves its query', async () => {
     expect(geographySummaryResource.description).toContain('25/3');
     expect(geographySummaryResource.description).toContain('satellite');
-    await geographySummaryResource.handler({ type: 'state', id: '28' }, createMockContext());
+    expect(geographySummaryResource.description).toContain('fcc_get_coverage_summary');
+    await geographySummaryResource.handler(
+      { type: 'state', id: '28' },
+      createMockContext({ errors: geographySummaryResource.errors }),
+    );
     expect(mockGetAreaSegments).toHaveBeenCalledWith(
       expect.objectContaining({ techFilter: 'acfosw', speedDown: '25' }),
       expect.anything(),
@@ -65,7 +69,7 @@ describe('geographySummaryResource', () => {
       await expect(
         geographySummaryResource.handler(
           { type: 'state', id: '28' },
-          createMockContext({ signal: controller.signal }),
+          createMockContext({ errors: geographySummaryResource.errors, signal: controller.signal }),
         ),
       ).rejects.toBe(error);
     },
@@ -73,7 +77,7 @@ describe('geographySummaryResource', () => {
 
   // Happy path — state
   it('returns coverage summary for a state geography', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '28' }, ctx);
     expect(result.geography.type).toBe('state');
     expect(result.geography.id).toBe('28');
@@ -88,7 +92,7 @@ describe('geographySummaryResource', () => {
 
   // Happy path — nation (id normalised to '0')
   it('returns nation-level summary and normalises id to "0"', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'nation', id: '0' }, ctx);
     expect(result.geography.type).toBe('nation');
     expect(result.geography.id).toBe('0');
@@ -96,7 +100,7 @@ describe('geographySummaryResource', () => {
 
   // Happy path — county
   it('returns county summary', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'county', id: '28049' }, ctx);
     expect(result.geography.type).toBe('county');
     expect(result.geography.id).toBe('28049');
@@ -113,21 +117,21 @@ describe('geographySummaryResource', () => {
     ['cbsa', '13820'],
     ['tribal', '2430R'],
   ])('accepts valid geography type "%s" with a well-shaped id', async (geoType, geoId) => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: geoType, id: geoId }, ctx);
     expect(result.geography.type).toBe(geoType);
   });
 
   // Invalid geography type throws
   it('throws ValidationError for unrecognised geography type', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     await expect(
       geographySummaryResource.handler({ type: 'zipcode', id: '98101' }, ctx),
     ).rejects.toThrow(/Invalid geography type/);
   });
 
   it('throws ValidationError for empty string type', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     await expect(geographySummaryResource.handler({ type: '', id: '28' }, ctx)).rejects.toThrow();
   });
 
@@ -137,7 +141,7 @@ describe('geographySummaryResource', () => {
    */
   describe('GEOID validation', () => {
     it('separates malformed tribal GEOIDs from well-formed IDs without Area Table rows', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       await expect(
         geographySummaryResource.handler({ type: 'tribal', id: '2430r' }, ctx),
       ).rejects.toMatchObject({ code: JsonRpcErrorCode.ValidationError });
@@ -156,7 +160,7 @@ describe('geographySummaryResource', () => {
     ])(
       'rejects geography type "%s" with mis-shaped id "%s" before querying',
       async (geoType, geoId) => {
-        const ctx = createMockContext();
+        const ctx = createMockContext({ errors: geographySummaryResource.errors });
         await expect(
           geographySummaryResource.handler({ type: geoType, id: geoId }, ctx),
         ).rejects.toMatchObject({ code: JsonRpcErrorCode.ValidationError });
@@ -165,14 +169,14 @@ describe('geographySummaryResource', () => {
     );
 
     it('names the county-FIPS correction when a 5-digit id is read as a state', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       await expect(
         geographySummaryResource.handler({ type: 'state', id: '06037' }, ctx),
       ).rejects.toThrow(/county FIPS/);
     });
 
     it('rejects a non-numeric id', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       await expect(
         geographySummaryResource.handler({ type: 'state', id: 'CA' }, ctx),
       ).rejects.toThrow(/not all digits/);
@@ -181,13 +185,14 @@ describe('geographySummaryResource', () => {
     it('returns not-found naming 2021-06-30, cross-filing changes, fcc_search_geographies, and fcc_get_coverage_summary without format blame', async () => {
       mockGetAreaSegments.mockResolvedValue([]);
       mockGetGeographyName.mockResolvedValue(undefined);
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       await expect(
         geographySummaryResource.handler({ type: 'county', id: '02261' }, ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.NotFound,
         message: expect.stringContaining('2021-06-30'),
         data: {
+          reason: 'geography_not_found',
           recovery: {
             hint: expect.stringContaining('fcc_search_geographies'),
           },
@@ -230,14 +235,21 @@ describe('geographySummaryResource', () => {
           competitivePct: 0,
         },
       ]);
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       const result = await geographySummaryResource.handler({ type: 'county', id: '28049' }, ctx);
       expect(result.population.total).toBe(0);
+      expect(
+        JSON.parse(JSON.stringify(geographySummaryResource.output!.parse(result))),
+      ).toMatchObject({
+        techFilter: 'acfosw',
+        speedDownMbps: 25,
+        population: { total: 0 },
+      });
       expect(result.segments).toHaveLength(1);
     });
 
     it('reaches the service for nation-level reads, which carry no shape rule', async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: geographySummaryResource.errors });
       const result = await geographySummaryResource.handler({ type: 'nation', id: '0' }, ctx);
       expect(result.geography.id).toBe('0');
       expect(mockGetAreaSegments).toHaveBeenCalled();
@@ -262,7 +274,7 @@ describe('geographySummaryResource', () => {
         competitivePct: 100,
       },
     ]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '06' }, ctx);
     expect(result.unservedPct).toBe(0);
     expect(result.coveragePct).toBe(100);
@@ -286,7 +298,7 @@ describe('geographySummaryResource', () => {
         competitivePct: 0,
       },
     ]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '00' }, ctx);
     expect(result.coveragePct).toBe(0);
     expect(result.unservedPct).toBe(0);
@@ -307,7 +319,7 @@ describe('geographySummaryResource', () => {
       },
     };
     mockGetAreaSegments.mockResolvedValue([MOCK_SEGMENT, seg2]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '28' }, ctx);
     expect(result.population.total).toBe(200000);
     expect(result.population.noCoverage).toBe(60000);
@@ -317,9 +329,16 @@ describe('geographySummaryResource', () => {
   // Geography name failure is non-fatal
   it('continues without geography name if getGeographyName rejects', async () => {
     mockGetGeographyName.mockRejectedValue(new Error('lookup failed'));
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '28' }, ctx);
     expect(result.geography.name).toBeUndefined();
+    expect(
+      JSON.parse(JSON.stringify(geographySummaryResource.output!.parse(result))),
+    ).toMatchObject({
+      techFilter: 'acfosw',
+      speedDownMbps: 25,
+      notice: expect.stringContaining('unavailable'),
+    });
     expect(result.population.total).toBe(100000);
   });
 
@@ -331,7 +350,7 @@ describe('geographySummaryResource', () => {
       tribal: 'T' as const,
     };
     mockGetAreaSegments.mockResolvedValue([tribalSeg]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'tribal', id: '2430R' }, ctx);
     expect(result.segments[0]!.urbanRural).toBe('R');
     expect(result.segments[0]!.tribal).toBe('T');
@@ -355,7 +374,7 @@ describe('geographySummaryResource', () => {
         competitivePct: 66.7,
       },
     ]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '01' }, ctx);
     // 1/3 = 33.333... → 33.3
     const decimalPlaces = (result.unservedPct.toString().split('.')[1] ?? '').length;
@@ -364,14 +383,14 @@ describe('geographySummaryResource', () => {
 
   // Security — injection-like type string
   it('throws on type strings that contain path traversal characters', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     await expect(
       geographySummaryResource.handler({ type: '../etc/passwd', id: '28' }, ctx),
     ).rejects.toThrow(/Invalid geography type/);
   });
 
   it('throws on type string with SQL-injection-like content', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     await expect(
       geographySummaryResource.handler({ type: "state' OR '1'='1", id: '28' }, ctx),
     ).rejects.toThrow(/Invalid geography type/);
@@ -379,7 +398,7 @@ describe('geographySummaryResource', () => {
 
   // Security — no secret values in output
   it('does not expose environment variable names in output', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '28' }, ctx);
     const serialized = JSON.stringify(result);
     expect(serialized).not.toMatch(/API_KEY/i);
@@ -389,7 +408,7 @@ describe('geographySummaryResource', () => {
 
   // dataVintage always present
   it('includes dataVintage in output', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: geographySummaryResource.errors });
     const result = await geographySummaryResource.handler({ type: 'state', id: '28' }, ctx);
     expect(typeof result.dataVintage).toBe('string');
     expect(result.dataVintage.length).toBeGreaterThan(0);

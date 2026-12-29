@@ -309,15 +309,18 @@ describe('FCC response boundaries', () => {
     const fetchMock = vi.fn(async () => new Response('{'));
     vi.stubGlobal('fetch', fetchMock);
     const unavailable = new Set<string>();
-    const pending = new OpenDataService(config, storage, serverConfig).getProviderNames(
-      ['130317'],
-      createMockContext(),
-      unavailable,
+    const ctx = createMockContext();
+    const pending = new OpenDataService(config, storage, serverConfig).getGeographyNames(
+      'county',
+      ['53033'],
+      ctx,
+      undefined,
+      { callerSignal: ctx.signal, unavailableIds: unavailable },
     );
 
     await vi.runAllTimersAsync();
     await expect(pending).resolves.toEqual(new Map());
-    expect([...unavailable]).toEqual(['130317']);
+    expect([...unavailable]).toEqual(['53033']);
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 });

@@ -55,7 +55,7 @@
         },
         {
           "name": "FCC_MIRROR_PATH",
-          "description": "Directory holding the Form 477 mirror SQLite files.",
+          "description": "Directory for the Form 477 mirror and independent fixed BDC SQLite index.",
           "format": "string",
           "isRequired": false,
           "default": "data/fcc-mirror"
@@ -119,7 +119,7 @@
         },
         {
           "name": "FCC_MIRROR_PATH",
-          "description": "Directory holding the Form 477 mirror SQLite files.",
+          "description": "Directory for the Form 477 mirror and independent fixed BDC SQLite index.",
           "format": "string",
           "isRequired": false,
           "default": "data/fcc-mirror"

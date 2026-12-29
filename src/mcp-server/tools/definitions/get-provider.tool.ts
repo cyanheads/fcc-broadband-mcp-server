@@ -18,12 +18,6 @@ import {
   UPLOAD_SPEED_TIER_LABELS,
 } from '@/services/open-data/types.js';
 
-const NO_POPULATION_NOTICE =
-  'No national population coverage is reported for this holding company in the FCC provider summary. Business-only carriers appear this way; use fcc_search_availability for their block-level deployments.';
-
-const HISTORICAL_NO_POPULATION_NOTICE =
-  'No national population coverage is reported for this holding company in this historical FCC provider summary. Business-only carriers appear this way; fcc_search_availability covers June 2021 blocks only and cannot confirm historical block-level deployments.';
-
 const downloadTierItem = z
   .object({
     tier: z.string().describe('Download speed threshold (e.g., "25 Mbps").'),
@@ -63,7 +57,7 @@ export const getProviderTool = tool('fcc_get_provider', {
       .string()
       .regex(/^\d+$/)
       .describe(
-        'Holding company number from fcc_search_providers — digits only, e.g. "130317" for Comcast Corporation.',
+        'Holding company number from fcc_search_availability for the same filing or fcc_search_providers for June 2021. Digits only, e.g. "130317" for Comcast Corporation.',
       ),
     as_of_date: areaFilingDateInput,
   }),
@@ -132,7 +126,7 @@ export const getProviderTool = tool('fcc_get_provider', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No provider found with the given hoconum in the selected Form 477 filing.',
       recovery:
-        'Use fcc_search_providers with a holding company name to find valid hoconum values, or try a different supported as_of_date.',
+        'Use hoconum from fcc_search_availability with the same as_of_date or fcc_search_providers for June 2021. A BDC provider ID may have no Form 477 profile.',
     },
     {
       reason: 'live_provider_timeout',
@@ -155,7 +149,7 @@ export const getProviderTool = tool('fcc_get_provider', {
         input.as_of_date === LATEST_AREA_FILING_DATE ? '' : ` in the ${input.as_of_date} filing`;
       throw ctx.fail(
         'provider_not_found',
-        `No provider found with hoconum "${input.hoconum}"${scope}. Use fcc_search_providers to find valid hoconum values.`,
+        `No provider found with hoconum "${input.hoconum}"${scope}.`,
       );
     }
 
@@ -179,9 +173,7 @@ export const getProviderTool = tool('fcc_get_provider', {
 
     if (speedTierPopulation.length === 0 && uploadSpeedTierPopulation.length === 0) {
       ctx.enrich.notice(
-        input.as_of_date === LATEST_AREA_FILING_DATE
-          ? NO_POPULATION_NOTICE
-          : HISTORICAL_NO_POPULATION_NOTICE,
+        `No national population coverage is reported for this holding company. This can occur for business-only carriers. To check block deployments, use fcc_search_availability with as_of_date=${input.as_of_date}.`,
       );
     }
 

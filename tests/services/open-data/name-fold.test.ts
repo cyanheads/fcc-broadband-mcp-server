@@ -58,6 +58,7 @@ describe('foldSearchName', () => {
     expect(foldSearchName('  Comcast  ')).toBe(' COMCAST ');
     expect(foldSearchName(' Comcast')).toBe(' COMCAST');
     expect(foldSearchName('   ')).toBe(' ');
+    expect(foldSearchName('a  \u0301  é')).toBe('A  E');
   });
 
   it('preserves ASCII and fullwidth wildcards without NFKD compatibility folding', () => {
@@ -82,6 +83,28 @@ describe('foldSearchName', () => {
       const delta = process.threadCpuUsage(start);
       return delta.user + delta.system;
     }
+
+    it('bounds CPU growth for Unicode input', () => {
+      const input = (n: number) => '\u0301\u0327'.repeat(n / 2);
+      const small = input(SMALL_N);
+      foldSearchName(small);
+      for (let n = SMALL_N * 2; n <= LARGE_N; n *= 2) {
+        const large = input(n);
+        let growth = Infinity;
+        let cost = Infinity;
+        for (let pair = 0; pair < BATCH_PAIRS; pair++) {
+          const baseline =
+            cpuUs(() => {
+              for (let i = 0; i < 8; i++) foldSearchName(small);
+            }) / 8;
+          const elapsed = cpuUs(() => foldSearchName(large));
+          cost = Math.min(cost, elapsed);
+          growth = Math.min(growth, elapsed / baseline);
+        }
+        expect(cost).toBeLessThan(50_000);
+        expect(growth).toBeLessThan((4 * n) / SMALL_N);
+      }
+    }, 0);
 
     const shapes: ReadonlyArray<[string, (n: number) => string]> = [
       ['line-break section shape', (n) => `${'§1 x'.repeat(n)}\ny`],

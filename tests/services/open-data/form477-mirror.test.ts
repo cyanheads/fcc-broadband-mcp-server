@@ -352,7 +352,7 @@ describe('mirror-failure fallback', () => {
     const service = makeService(mirror);
     const first = await service.searchProviders({ nameSearch: 'Paging', limit: 200 }, ctx);
     expect(first.matched).toBe(801);
-    expect(first.scanTruncated).toBe(false);
+    expect(first).not.toHaveProperty('scanTruncated');
     const second = await service.searchProviders(
       { nameSearch: 'Paging', limit: 200, offset: 200 },
       ctx,
@@ -1363,7 +1363,7 @@ describe('provider aggregations (full-corpus gate)', () => {
     const options = { countyFips: '28115', market: 'consumer', techCodes: ['50'] } as const;
     const filters = { ...options, techCodes: [...options.techCodes] };
     const result = await service.searchProviders(filters, ctx);
-    expect(result.scanTruncated).toBe(false);
+    expect(result).not.toHaveProperty('scanTruncated');
     expect(result.providers.map((p) => [p.hoconum, p.holdingCompanyName])).toEqual(companies);
     expect(result.providers[0]).toMatchObject({
       statesServed: ['MS', 'WA'],
@@ -1517,11 +1517,33 @@ describe('provider aggregations (full-corpus gate)', () => {
     expect(padded.providers).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it('serves searchProviders live under partial coverage', async () => {
+  it('uses the index under partial coverage and while alias repair is pending', async () => {
     const service = makeService(mirror);
-    fetchMock.mockResolvedValueOnce(liveJson([]));
-    await service.searchProviders({ nameSearch: 'Comcast' }, ctx);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const result = await service.searchProviders({ nameSearch: 'Comcast' }, ctx);
+    expect(result.providers.map((p) => p.hoconum)).toEqual(['130317']);
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    (await mirror.stores.providerDim.raw()).exec('UPDATE provider_alias_repair SET complete = 0');
+    const legacy = await service.searchProviders({ nameSearch: 'WaveDivision' }, ctx);
+    expect(legacy.providers).toMatchObject([
+      { hoconum: '130079', holdingCompanyName: 'WaveDivision Holdings, LLC' },
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it.each([
+    'UPDATE provider_alias_repair SET complete = 0',
+    'DELETE FROM provider_alias_repair',
+    'DELETE FROM provider_dim',
+  ])('declines incomplete provider data under a full deployment marker (%s)', async (sql) => {
+    await markCovered(mirror.stores.deployment, FULL_SCOPE);
+    (await mirror.stores.providerDim.raw()).exec(sql);
+    const service = makeService(mirror);
+    expect((await service.searchProviders({ state: 'VA' }, ctx)).matched).toBe(120);
+    const county = await service.searchProviders({ countyFips: '51041' }, ctx);
+    expect(county.matched).toBe(20);
+    expect(county.providers[0]?.statesServed).toContain('VA');
+    expect(await mirror.providerFootprints(['130235'])).toBeUndefined();
+    expect(await mirror.providerSummary('130235')).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('serves searchProviders from the provider dimension under the full marker', async () => {
@@ -1536,9 +1558,8 @@ describe('provider aggregations (full-corpus gate)', () => {
       statesServed: ['DC', 'MD'],
       techCodes: ['43', '50'],
     });
-    // The FTS5 index reaches every match, so a mirror read this short is complete.
     expect(result.matched).toBe(1);
-    expect(result.scanTruncated).toBe(false);
+    expect(result).not.toHaveProperty('scanTruncated');
   });
 
   it('filters the dimension by state and tech', async () => {
@@ -1927,8 +1948,7 @@ describe('store query ceilings', () => {
 
   it('accepts the widest provider search the service can ask for and rejects one row more', async () => {
     await markCovered(mirror.stores.deployment, FULL_SCOPE);
-    // open-data-service.searchProviders: Math.min(limit ?? 50, 200) * 10.
-    const widest = 200 * 10;
+    const widest = MAX_PROVIDER_SEARCH_ROWS;
     await expect(
       mirror.searchProviders({ nameSearch: 'comcast', rowLimit: widest }),
     ).resolves.toHaveLength(3);

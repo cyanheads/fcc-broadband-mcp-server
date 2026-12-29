@@ -2,8 +2,8 @@
  * @fileoverview Read-side facade for the local Form 477 mirror. Each method
  * mirrors one OpenDataService query shape and returns rows in the same raw
  * shape the live Socrata API produces — or `undefined` when the mirror cannot
- * authoritatively serve the request, signalling the caller to fall back to the
- * live API silently.
+ * authoritatively serve the request. Provider searches then use the bundled
+ * index. Other reads fall back to the live API.
  *
  * Serving rule (two tiers, because a partial mirror must never fake
  * completeness):
@@ -103,6 +103,11 @@ export class Form477Mirror {
       return true;
     }
     return false;
+  }
+
+  /** The full marker lives in deployment.sqlite and can outlast providers.sqlite. */
+  async #providersReady(): Promise<boolean> {
+    return (await this.#fullCorpus()) && providerAliasesReady(this.#stores);
   }
 
   /** Gate for a geography key: state coverage when the GEOID embeds one, else full corpus. */
@@ -275,7 +280,7 @@ export class Form477Mirror {
       signal?: AbortSignal;
     },
   ): Promise<RawProviderRow[] | undefined> {
-    if (!(await this.#fullCorpus())) return;
+    if (!(await this.#providersReady())) return;
     const name = options.nameSearch?.trim() ? foldSearchName(options.nameSearch) : undefined;
     if (options.countyFips) {
       const handle = await this.#stores.deployment.raw();
@@ -304,7 +309,6 @@ export class Form477Mirror {
           )
         : rows;
     }
-    if ((name || options.market) && !(await providerAliasesReady(this.#stores))) return;
     const filters: QueryFilter[] = [];
     if (options.state) filters.push({ column: 'stateabbr', op: 'eq', value: options.state });
     if (options.techCodes?.length) {
@@ -354,7 +358,7 @@ export class Form477Mirror {
   async providerFootprints(
     hoconums: string[],
   ): Promise<Map<string, ProviderFootprint> | undefined> {
-    if (!(await this.#fullCorpus())) return;
+    if (!(await this.#providersReady())) return;
     const footprints = new Map<string, ProviderFootprint>();
     const handle = await this.#stores.providerDim.raw();
     const query = handle.prepare<{ stateabbr: SqlValue; techcode: SqlValue }>(
@@ -388,7 +392,7 @@ export class Form477Mirror {
   ): Promise<
     { holdingCompanyName: string; summaryRows: RawProviderSummaryRow[] } | null | undefined
   > {
-    if (!(await this.#fullCorpus())) return;
+    if (!(await this.#providersReady())) return;
     const dim = await this.#stores.providerDim.query({
       filters: [{ column: 'hoconum', op: 'eq', value: hoconum }],
       limit: MAX_PROVIDER_SUMMARY_ROWS,

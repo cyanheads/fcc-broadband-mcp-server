@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { listDownloadsTool } from '@/mcp-server/tools/definitions/list-downloads.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockListDownloads = vi.fn();
 
@@ -111,7 +112,7 @@ describe('listDownloadsTool', () => {
         state: 'WA',
         providerName: 'Comcast',
       }),
-      ctx,
+      expect.objectContaining({ ...ctx, signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -327,7 +328,7 @@ describe('listDownloadsTool', () => {
     await listDownloadsTool.handler(input, ctx);
     expect(mockListDownloads).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 25, offset: 50 }),
-      ctx,
+      expect.objectContaining({ ...ctx, signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -337,7 +338,7 @@ describe('listDownloadsTool', () => {
     await listDownloadsTool.handler(input, ctx);
     expect(mockListDownloads).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 50, offset: 0 }),
-      ctx,
+      expect.objectContaining({ ...ctx, signal: expect.any(AbortSignal) }),
     );
   });
 

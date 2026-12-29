@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import {
   areaFilingDateInput,
   areaVintage,
@@ -217,6 +218,13 @@ export const findUnderservedTool = tool(TOOL_NAME, {
    */
   errors: [
     {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
+    {
       reason: 'invalid_geography_combo',
       code: JsonRpcErrorCode.ValidationError,
       when: 'geography_type="tribal" is paired with a state filter.',
@@ -257,10 +265,12 @@ export const findUnderservedTool = tool(TOOL_NAME, {
       throw ctx.fail('unknown_state', `"${state}" is not a USPS state or territory abbreviation.`);
     }
     const service = getOpenDataService();
-    const requestCtx = {
-      ...ctx,
-      signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(48_000)]),
-    };
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
     // The scan reads every matching row it can; the caller-facing `limit` trims
     // the ranked list afterwards and never bounds the data the ranking sees.
     const scan = await service.getAreaStatsByType(

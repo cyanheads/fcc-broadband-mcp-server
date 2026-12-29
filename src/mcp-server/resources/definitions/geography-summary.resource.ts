@@ -4,7 +4,8 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import {
   FORM477_SNAPSHOT_LABEL,
   LATEST_AREA_FILING_DATE,
@@ -13,11 +14,12 @@ import { geographyNameNotices, readOptionalNames } from '@/services/open-data/na
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { geoidShapeError } from '@/services/open-data/types.js';
 
+const settings = { techFilter: 'acfosw', speedDownMbps: 25 } as const;
+
 export const geographySummaryResource = resource('fcc-broadband://geography/{type}/{id}/summary', {
   name: 'fcc-broadband-geography-summary',
   description:
-    'Broadband coverage summary for a specific geography: provider counts by speed tier, urban/rural split, tribal breakdown. ' +
-    'Addressable by type and GEOID. Uses a fixed 25/3 Mbps download/upload threshold and satellite-inclusive acfosw technology filter for the June 2021 population snapshot; it cannot establish current eligibility or address service.',
+    'June 2021 population by provider count, urban/rural status and tribal status at the 25/3 Mbps tier. The acfosw filter includes satellite. For the terrestrial default, use fcc_get_coverage_summary. These historical data cannot establish current eligibility or address service.',
   mimeType: 'application/json',
   params: z.object({
     type: z
@@ -32,6 +34,10 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
       ),
   }),
   output: z.object({
+    techFilter: z.literal(settings.techFilter).describe('Satellite-inclusive technology filter.'),
+    speedDownMbps: z
+      .literal(settings.speedDownMbps)
+      .describe('Download threshold for the 25/3 Mbps tier.'),
     geography: z
       .object({
         type: z.string().describe('Geography type.'),
@@ -68,6 +74,22 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
     notice: z.string().optional().describe('Disclosures about the queried geography or its name.'),
   }),
 
+  errors: [
+    {
+      reason: 'geography_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'No Area Table rows exist for this geography in the June 2021 filing.',
+      recovery: `Call fcc_search_geographies with as_of_date="${LATEST_AREA_FILING_DATE}" to check June 2021 IDs, or call fcc_get_coverage_summary with an earlier as_of_date if this ID belongs to a prior filing.`,
+    },
+    {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
+  ],
+
   async handler(params, ctx) {
     const validTypes = ['nation', 'state', 'county', 'cd', 'place', 'cbsa', 'tribal'];
     if (!validTypes.includes(params.type)) {
@@ -90,21 +112,27 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
     const service = getOpenDataService();
     const geographyId = params.type === 'nation' ? '0' : params.id;
     const availability = { callerSignal: ctx.signal, unavailableIds: new Set<string>() };
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
     const [segments, geoName] = await Promise.all([
       service.getAreaSegments(
         {
           geographyType: params.type,
           ...(params.type !== 'nation' && { geographyId: params.id }),
-          techFilter: 'acfosw',
-          speedDown: '25',
+          techFilter: settings.techFilter,
+          speedDown: String(settings.speedDownMbps),
         },
-        ctx,
+        requestCtx,
       ),
       readOptionalNames(
-        () => service.getGeographyName(params.type, geographyId, ctx),
+        () => service.getGeographyName(params.type, geographyId, requestCtx),
         [geographyId],
         availability,
-        ctx.signal,
+        requestCtx.signal,
       ),
     ]);
 
@@ -114,13 +142,10 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
      * which still comes back as segments and reads as genuine zero coverage below.
      */
     if (segments.length === 0) {
-      throw notFound(
+      throw ctx.fail(
+        'geography_not_found',
         `No Area Table rows found for geography type="${params.type}", id="${geographyId}" in the ${LATEST_AREA_FILING_DATE} (June 2021) filing. Geography IDs can differ between Form 477 filings.`,
-        {
-          recovery: {
-            hint: `Call fcc_search_geographies with as_of_date="${LATEST_AREA_FILING_DATE}" to check June 2021 IDs, or call fcc_get_coverage_summary with an earlier as_of_date if this ID belongs to a prior filing.`,
-          },
-        },
+        ctx.recoveryFor('geography_not_found'),
       );
     }
 
@@ -153,6 +178,7 @@ export const geographySummaryResource = resource('fcc-broadband://geography/{typ
       );
     }
     return {
+      ...settings,
       ...(notices.length > 0 && { notice: notices.join(' ') }),
       geography: {
         type: params.type,

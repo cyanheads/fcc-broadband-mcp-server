@@ -15,7 +15,6 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareAreasTool } from '@/mcp-server/tools/definitions/compare-areas.tool.js';
 import { findUnderservedTool } from '@/mcp-server/tools/definitions/find-underserved.tool.js';
@@ -24,6 +23,7 @@ import { getProviderTool } from '@/mcp-server/tools/definitions/get-provider.too
 import { listDownloadsTool } from '@/mcp-server/tools/definitions/list-downloads.tool.js';
 import { searchGeographiesTool } from '@/mcp-server/tools/definitions/search-geographies.tool.js';
 import { searchProvidersTool } from '@/mcp-server/tools/definitions/search-providers.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockGetAreaStatsBatch = vi.fn();
 const mockGetAreaStatsByType = vi.fn();
@@ -148,8 +148,6 @@ describe('tool argument pipeline', () => {
           techCodes: ['50'],
         },
       ],
-      scanRowCap: 1_000,
-      scanTruncated: false,
     });
     mockSearchGeographies.mockResolvedValue({ geographies: [] });
     mockListDownloads.mockResolvedValue({ files: [], total: 0 });

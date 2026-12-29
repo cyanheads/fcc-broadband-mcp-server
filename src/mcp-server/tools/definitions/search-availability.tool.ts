@@ -7,7 +7,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { FORM477_SNAPSHOT_LABEL } from '@/services/open-data/area-filing-periods.js';
+import { fccDeadline } from '@/services/fcc-deadline.js';
+import {
+  areaFilingDateInput,
+  FORM477_SNAPSHOT_LABEL,
+  LATEST_AREA_FILING_DATE,
+} from '@/services/open-data/area-filing-periods.js';
 import { getOpenDataService } from '@/services/open-data/open-data-service.js';
 import { sortDeploymentRecords, TECH_CODE_LABELS, TECH_CODES } from '@/services/open-data/types.js';
 
@@ -23,10 +28,11 @@ function formatBlockSample(blocks: readonly { blockFips: string }[], maxShown = 
 export const searchAvailabilityTool = tool('fcc_search_availability', {
   title: 'Search Broadband Availability',
   description:
-    'Queries broadband providers and advertised consumer speeds for one census block or a batch of up to 100 distinct 2010 census blocks from FCC Form 477 data (as of June 2021). Business-only filings report availability without business bandwidth. Answers "which ISPs serve this location and what speeds do they offer?" — the core tool for address-level broadband lookup. Accepts either a single 15-digit 2010 block FIPS code or a non-empty array of them (such as boundaryBlocks from fcc_geocode_block); requests with more than 100 distinct blocks read the first 100 in request order and return the rest in remainingBlocks. Data reflects ISP-reported availability at the block level, which may overstate actual coverage for some addresses.',
+    'Find broadband providers and advertised consumer speeds in one Form 477 filing from December 2016 through June 2021 (default). Business-only filings report availability without business bandwidth. Use fcc_geocode_block with a street address or coordinates, then pass blockFips or boundaryBlocks (2010). Reads up to 100 distinct blocks in request order and returns overflow in remainingBlocks. Compare providers by hoconum across filings. Block reports cannot establish address service. For newer BDC data, use fcc_get_current_availability with a 2020 block GEOID when listed.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
+    as_of_date: areaFilingDateInput,
     block_fips: z
       .union([
         z
@@ -46,7 +52,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
           ),
       ])
       .describe(
-        'One 15-digit census block FIPS code or a non-empty array of them on 2010 census boundaries, the vintage this Form 477 dataset is keyed by (e.g., "530330081002024"). Obtain from fcc_geocode_block using address coordinates — a 2020-vintage block ID matches no deployment row. Up to 100 distinct blocks are read per call.',
+        'One 15-digit 2010 block FIPS code or a non-empty array of them from fcc_geocode_block. The same digits may identify a different block on 2020 boundaries. Use only 2010 IDs for every Form 477 filing.',
       ),
     tech_filter: z
       .array(z.enum(TECH_CODES))
@@ -150,13 +156,11 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       .array(z.string())
       .optional()
       .describe(
-        'Distinct requested block FIPS codes beyond the 100-block per-call cap, in request order. Pass this array as block_fips in a follow-up call.',
+        'Distinct requested block FIPS codes beyond the 100-block per-call cap, in request order. Pass this array as block_fips with the same as_of_date and filters.',
       ),
     dataVintage: z
       .string()
-      .describe(
-        'Block deployment data as of June 2021. BDC bulk-file manifests for newer data require a deployment with BDC credentials.',
-      ),
+      .describe('Selected Form 477 deployment filing date or June 2021 snapshot label.'),
   }),
 
   // Agent-facing success-path context: applied filter echo and notices.
@@ -164,6 +168,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
   enrichment: {
     appliedFilters: z
       .object({
+        asOfDate: z.string().describe('Selected deployment filing in YYYY-MM-DD format.'),
         techFilter: z
           .array(z.string())
           .optional()
@@ -193,7 +198,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
   enrichmentTrailer: {
     appliedFilters: {
       render: (filters) => {
-        const lines: string[] = [];
+        const lines = [`- **Filing date:** ${filters.asOfDate}`];
         if (filters.techFilter?.length)
           lines.push(`- **Tech filter:** ${filters.techFilter.join(', ')}`);
         if (filters.minSpeedDown !== undefined)
@@ -202,14 +207,19 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
           lines.push(
             `- **Service type:** ${filters.consumerFilter ? 'Consumer' : 'Business'} service (includes dual-market filings)`,
           );
-        return lines.length > 0
-          ? `**Applied Filters:**\n${lines.join('\n')}`
-          : '**Applied Filters:** none';
+        return `**Applied Filters:**\n${lines.join('\n')}`;
       },
     },
   },
 
   errors: [
+    {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
     {
       reason: 'block_not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -235,16 +245,23 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
 
     const filedBlocks = new Set<string>();
     const notices: string[] = [];
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
     const records = await service.getDeploymentByBlock(
       singleBlock ?? blocksToRead,
       {
+        asOfDate: input.as_of_date,
         ...(input.tech_filter?.length && { techCodes: input.tech_filter }),
         ...(input.min_speed_down !== undefined && { minSpeedDown: input.min_speed_down }),
         ...(input.consumer !== undefined && { consumer: input.consumer }),
         filedBlocks,
         notices,
       },
-      ctx,
+      requestCtx,
     );
 
     const sortedRecords = sortDeploymentRecords(records, blocksToRead);
@@ -278,7 +295,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
         singleBlock !== undefined
           ? `No broadband providers found for census block ${singleBlock}. The block may be non-residential or have no reported coverage.`
           : `No broadband providers found for any of the ${blocksToRead.length} queried census blocks (${formatBlockSample(blocks)}). The blocks may be non-residential, 2020-vintage, or have no reported coverage.`;
-      throw ctx.fail('block_not_found', msg);
+      throw ctx.fail('block_not_found', `Form 477 filing ${input.as_of_date}. ${msg}`);
     }
 
     const providers = sortedRecords.map((r) => ({
@@ -307,6 +324,7 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
     });
 
     const appliedFilters = {
+      asOfDate: input.as_of_date,
       ...(input.tech_filter?.length && { techFilter: input.tech_filter }),
       ...(input.min_speed_down !== undefined && { minSpeedDown: input.min_speed_down }),
       ...(input.consumer !== undefined && { consumerFilter: input.consumer }),
@@ -343,12 +361,12 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
 
     if (remainingBlocks.length > 0) {
       notices.push(
-        `Read the first ${MAX_BLOCKS_PER_CALL} of ${distinctBlocks.length} distinct blocks; ${remainingBlocks.length} block(s) remain in remainingBlocks. Pass remainingBlocks as block_fips in your next fcc_search_availability call.`,
+        `Read the first ${MAX_BLOCKS_PER_CALL} of ${distinctBlocks.length} distinct blocks. Pass the ${remainingBlocks.length} entries in remainingBlocks as block_fips to fcc_search_availability with as_of_date=${input.as_of_date} and the same filters.`,
       );
     }
 
     if (notices.length > 0) {
-      ctx.enrich.notice(notices.join(' '));
+      ctx.enrich.notice(`Form 477 filing ${input.as_of_date}. ${notices.join(' ')}`);
     }
 
     return {
@@ -357,7 +375,8 @@ export const searchAvailabilityTool = tool('fcc_search_availability', {
       providers,
       totalProviders: holdingCompanyNumbers.size,
       ...(remainingBlocks.length > 0 && { remainingBlocks }),
-      dataVintage: FORM477_SNAPSHOT_LABEL,
+      dataVintage:
+        input.as_of_date === LATEST_AREA_FILING_DATE ? FORM477_SNAPSHOT_LABEL : input.as_of_date,
     };
   },
 

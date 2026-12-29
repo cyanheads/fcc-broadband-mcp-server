@@ -3,10 +3,11 @@
  * @module tests/tools/list-filing-periods.tool.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { listFilingPeriodsTool } from '@/mcp-server/tools/definitions/list-filing-periods.tool.js';
 import { FORM477_PERIODS as ALL_FORM477_PERIODS } from '@/services/bdc-api/types.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockListFilingPeriods = vi.fn();
 
@@ -27,7 +28,7 @@ describe('listFilingPeriodsTool', () => {
   });
 
   it('returns form477 periods sorted newest first', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: listFilingPeriodsTool.errors });
     const input = listFilingPeriodsTool.input.parse({ include_bdc: false });
     const result = await listFilingPeriodsTool.handler(input, ctx);
     expect(result.periods[0]!.asOfDate).toBe('2021-06-30');
@@ -40,7 +41,7 @@ describe('listFilingPeriodsTool', () => {
       ...FORM477_PERIODS,
       { asOfDate: '2024-06-30', source: 'bdc' as const },
     ]);
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: listFilingPeriodsTool.errors });
     const input = listFilingPeriodsTool.input.parse({ include_bdc: true });
     const result = await listFilingPeriodsTool.handler(input, ctx);
     expect(result.form477Count).toBe(3);
@@ -49,10 +50,13 @@ describe('listFilingPeriodsTool', () => {
   });
 
   it('passes includeBdc flag to service', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: listFilingPeriodsTool.errors });
     const input = listFilingPeriodsTool.input.parse({ include_bdc: true });
     await listFilingPeriodsTool.handler(input, ctx);
-    expect(mockListFilingPeriods).toHaveBeenCalledWith({ includeBdc: true }, ctx);
+    expect(mockListFilingPeriods).toHaveBeenCalledWith(
+      { includeBdc: true },
+      expect.objectContaining({ requestId: ctx.requestId, signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('discloses all supported and unsupported area filings on both surfaces', async () => {
@@ -99,10 +103,13 @@ describe('listFilingPeriodsTool', () => {
   });
 
   it('defaults include_bdc to false', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: listFilingPeriodsTool.errors });
     const input = listFilingPeriodsTool.input.parse({});
     await listFilingPeriodsTool.handler(input, ctx);
-    expect(mockListFilingPeriods).toHaveBeenCalledWith({ includeBdc: false }, ctx);
+    expect(mockListFilingPeriods).toHaveBeenCalledWith(
+      { includeBdc: false },
+      expect.objectContaining({ requestId: ctx.requestId, signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('formats output with periods table and credential status', () => {

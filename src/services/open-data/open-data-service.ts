@@ -1,7 +1,7 @@
 /**
  * @fileoverview FCC Open Data (Socrata) service — wraps opendata.fcc.gov for Form 477 data.
  * Provides access to block-level deployment, area coverage summaries, and provider data.
- * Area coverage and provider profiles can use earlier filings. Block-level deployment and provider search use June 2021.
+ * Area coverage, block deployments and provider profiles support earlier filings. Provider search uses June 2021.
  * @module services/open-data/open-data-service
  */
 
@@ -24,10 +24,10 @@ import {
   PROVIDER_TABLE_BY_DATE,
 } from './area-filing-periods.js';
 import { Form477Mirror, type MirroredDeploymentRow } from './mirror/form477-mirror.js';
-import { prefixUpperBound } from './mirror/state-fips.js';
 import { MAX_PROVIDER_SEARCH_ROWS, MAX_SCAN_ROWS } from './mirror/stores.js';
 import { foldSearchName } from './name-fold.js';
 import { type NameAvailability, readOptionalNames } from './name-lookup.js';
+import { getProviderIndex } from './provider-index.js';
 import {
   type AreaScanResult,
   type AreaSegment,
@@ -39,7 +39,6 @@ import {
   type GeographyMatch,
   type GeographySearchResult,
   PROVIDER_SUMMARY_ROLLUP_TECHS,
-  type ProviderFootprint,
   type ProviderSearchFilters,
   type ProviderSearchResult,
   type ProviderSummary,
@@ -111,73 +110,6 @@ function matchesDeploymentFilters(
  * than as a silent prefix.
  */
 const MAX_AREA_SCAN_ROWS = MAX_SCAN_ROWS;
-
-/**
- * Raw deployment rows one live provider search reads before deduplicating by
- * holding company.
- *
- * Cost tracks how far Socrata must scan to collect `$limit` matching rows, not
- * how many rows match overall, so a window bought coverage at the price of the
- * two shapes that matter most. Measured 2026-08-13 against the June 2021
- * snapshot: at 20,000 rows a broad `'%Tele%'` answered in 1.5s with 461 of its
- * 562 holding companies, but a full-name search for one small carrier
- * (`'%Arapahoe Telephone%'`) took 44s and a name matching nothing took 42s —
- * both past the deadline, and both are what a caller resolving a name to a
- * hoconum actually types. At 1,000 rows every shape lands inside the budget:
- * 0.7–1.7s for dense and rare matches alike, 6.9s worst case, 6.7s for a name
- * matching nothing. What it costs is sample breadth (165 of those 562, still
- * over three times the default page), which `scanTruncated` discloses.
- *
- * The window is deliberately unordered — `$order` sorts every matching row
- * before the window is taken, which collapses the page onto whichever holding
- * company sorts first (one provider instead of hundreds, measured).
- */
-const PROVIDER_SEARCH_SCAN_ROWS = 1_000;
-
-/**
- * Single-hoconum name lookups one directory page keeps in flight. Each is an
- * indexed point query; six at a time resolves a 25-entry page in about a second.
- */
-const PROVIDER_NAME_CONCURRENCY = 6;
-
-/**
- * Single-hoconum footprint lookups one provider search keeps in flight. A
- * search page runs to 200 companies where a directory page runs to 25, and the
- * footprint group is the heavier of the two queries, so it fans out wider.
- * Measured 2026-08-13 over 200 companies: 8.4s at twelve in flight against 6.7s
- * at twenty, both without a single upstream rejection — the extra pressure buys
- * little, so this sits at the lower of the two.
- */
-const PROVIDER_FOOTPRINT_CONCURRENCY = 12;
-
-/**
- * Rows one footprint query may return — a holding company's distinct
- * state × technology combinations. The columns' own domains bound the shape at
- * 56 jurisdictions × 10 technology codes, and the widest carrier in the June
- * 2021 snapshot files 259 combinations, so this ceiling never binds.
- */
-const MAX_FOOTPRINT_COMBOS = 1_000;
-
-/**
- * A deadline on either half of a provider search is not a transient hiccup —
- * every measured shape of the windowed read, a name matching nothing included,
- * lands inside seven seconds, and a single-hoconum footprint group stays near a
- * second — so a 30s breach means the dataset will not serve it, and three more
- * attempts only spend two minutes reaching the same answer (#14).
- */
-function searchTimeoutError(): McpError {
-  return new McpError(
-    JsonRpcErrorCode.Timeout,
-    `FCC Open Data provider search timed out after ${TIMEOUT_MS / 1000}s — retrying will not help.`,
-    {
-      reason: 'live_search_timeout',
-      retryable: false,
-      recovery: {
-        hint: 'FCC Open Data is not serving this search right now; try again later. Operators can enable the local Form 477 mirror (FCC_MIRROR_ENABLED=true) to search holding-company names locally.',
-      },
-    },
-  );
-}
 
 /**
  * Accumulates area table rows into a per-id stats map. When segment filters
@@ -299,16 +231,14 @@ export class OpenDataService {
     /**
      * Optional local Form 477 mirror (FCC_MIRROR_ENABLED). Each mirror method
      * returns `undefined` when its coverage gate cannot authoritatively serve
-     * the request, in which case the live Socrata path runs unchanged.
+     * the request. Provider search falls back to the bundled index, other reads to Socrata.
      */
     private readonly _mirror?: Form477Mirror,
   ) {}
 
   /**
    * Run one mirror read. `undefined` — mirror disabled, coverage gate declined,
-   * or the mirror layer failed — means the caller serves live; any other value
-   * (including `null`) is authoritative. A mirror failure must degrade to the
-   * live API unless cancellation has ended the request.
+   * or a read failed — selects the fallback. Cancellation always propagates.
    */
   private async fromMirror<T>(
     ctx: Context,
@@ -325,7 +255,7 @@ export class OpenDataService {
     } catch (error) {
       if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
         throw error;
-      ctx.log.warning('Form 477 mirror read failed — serving live', {
+      ctx.log.warning('Form 477 mirror read failed — using fallback', {
         dataset,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -563,6 +493,7 @@ export class OpenDataService {
   async getDeploymentByBlock(
     blockFips: string | readonly string[],
     options: {
+      asOfDate?: AreaFilingDate;
       techCodes?: string[];
       minSpeedDown?: number;
       consumer?: boolean;
@@ -577,10 +508,14 @@ export class OpenDataService {
     if (onlyBlock === undefined) return [];
     const fallbackBlock = requestedBlocks.length === 1 ? onlyBlock : '';
 
-    const local = await this.fromMirror(ctx, 'deployment', async (mirror) => {
-      const rows = await mirror.deploymentByBlock(requestedBlocks);
-      return rows ? { mirror, rows } : undefined;
-    });
+    const asOfDate = options.asOfDate ?? LATEST_AREA_FILING_DATE;
+    const local =
+      asOfDate === LATEST_AREA_FILING_DATE
+        ? await this.fromMirror(ctx, 'deployment', async (mirror) => {
+            const rows = await mirror.deploymentByBlock(requestedBlocks);
+            return rows ? { mirror, rows } : undefined;
+          })
+        : undefined;
 
     let rawRows: RawDeploymentRow[];
     if (local) {
@@ -591,7 +526,7 @@ export class OpenDataService {
           ? `blockcode='${requestedBlocks[0]}'`
           : `blockcode in (${requestedBlocks.map((b) => `'${b}'`).join(',')})`;
       const page = await this.fetchPagesUpTo<RawDeploymentRow>(
-        DATASET_IDS.DEPLOYMENT,
+        DEPLOYMENT_TABLE_BY_DATE[asOfDate],
         {
           $where: where,
           $order: ':id',
@@ -729,7 +664,7 @@ export class OpenDataService {
 
   /**
    * Aggregates every segment in sequential batches of at most 50 geography
-   * IDs, sharing one 48 second deadline across all batches and retries.
+   * IDs, sharing the caller's deadline across all batches and retries.
    * Segment filtering runs in memory over the unfiltered batch rows so both
    * live and mirror paths distinguish matched zero-population segments from
    * unmatched IDs without issuing an extra request.
@@ -759,7 +694,6 @@ export class OpenDataService {
     }>
   > {
     const asOfDate = options.asOfDate ?? LATEST_AREA_FILING_DATE;
-    ctx = { ...ctx, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(48_000)]) };
     const rows: RawAreaRow[] = [];
     for (let offset = 0; offset < options.geographyIds.length; offset += 50) {
       ctx.signal.throwIfAborted();
@@ -803,7 +737,7 @@ export class OpenDataService {
 
   /**
    * Scans every area table row matching a geography type and groups them by
-   * GEOID. There is no caller-supplied row budget: the scan runs to the end of
+   * GEOID under the caller's deadline. The scan runs to the end of
    * the match or to `MAX_AREA_SCAN_ROWS`, and reports which of the two it was
    * so the caller can disclose an incomplete scan instead of ranking a prefix.
    */
@@ -821,7 +755,6 @@ export class OpenDataService {
     ctx: Context,
   ): Promise<AreaScanResult> {
     const asOfDate = options.asOfDate ?? LATEST_AREA_FILING_DATE;
-    ctx = { ...ctx, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(48_000)]) };
     const mirrored = await this.fromAreaMirror(asOfDate, ctx, (m) =>
       m.areaStatsByType({ ...options, maxRows: MAX_AREA_SCAN_ROWS }),
     );
@@ -917,184 +850,56 @@ export class OpenDataService {
     };
   }
 
-  /**
-   * A holding company's whole national footprint — every state it filed in and
-   * every technology it deployed — one company at a time.
-   *
-   * The provider search reads a bounded window of raw deployment rows, so the
-   * states and technologies visible inside that window are a subset of what a
-   * company actually filed: for Comcast a 1,000-row window shows 3 of its 5
-   * technology codes and 37 of its 49 states (measured 2026-08-13). Grouping
-   * `stateabbr, techcode` under a single-hoconum `$where` is indexed and stays
-   * near a second even for the largest carriers; the same grouping under an
-   * `IN (…)` list is not (32s for two large carriers against 3.4s for the same
-   * two one at a time), so this fans out point queries instead of batching
-   * them. Nothing here narrows the footprint to the search's own filters — the
-   * filters choose which companies come back, not what is true of them.
-   *
-   * Hoconums arrive from upstream JSON and are interpolated into SoQL, so
-   * anything but digits is not a hoconum and is dropped rather than queried.
-   */
-  private async providerFootprints(
-    hoconums: string[],
-    ctx: Context,
-  ): Promise<Map<string, ProviderFootprint>> {
-    const mirrored = await this.fromMirror(ctx, 'provider-dimension', (m) =>
-      m.providerFootprints(hoconums),
-    );
-    if (mirrored) return mirrored;
-
-    const footprints = new Map<string, ProviderFootprint>();
-    const pending = hoconums.filter((h) => /^\d+$/.test(h));
-
-    const resolve = async (): Promise<void> => {
-      for (let hoconum = pending.pop(); hoconum !== undefined; hoconum = pending.pop()) {
-        const url = this.buildUrl(DATASET_IDS.DEPLOYMENT, {
-          $select: 'stateabbr,techcode',
-          $where: `hoconum='${hoconum}'`,
-          $group: 'stateabbr,techcode',
-          $limit: MAX_FOOTPRINT_COMBOS,
-        });
-        const rows = await this.fetchJson<RawProviderRow>(url, ctx, {
-          timeoutError: searchTimeoutError,
-        });
-        const states = new Set<string>();
-        const techs = new Set<string>();
-        for (const r of rows) {
-          if (r.stateabbr) states.add(r.stateabbr);
-          if (r.techcode) techs.add(r.techcode);
-        }
-        footprints.set(hoconum, { states: [...states].sort(), techs: [...techs].sort() });
-      }
-    };
-
-    await Promise.all(
-      Array.from({ length: Math.min(PROVIDER_FOOTPRINT_CONCURRENCY, pending.length) }, resolve),
-    );
-    return footprints;
-  }
-
-  /**
-   * Searches for providers by name/state/technology, deduplicating by holding
-   * company here rather than upstream.
-   *
-   * The live query carries no `$group`: aggregating the deployment table is
-   * bounded by how many rows match before grouping, not by how narrow the
-   * `$where` looks, and a substring search on `holdingcompanyname` cannot
-   * use an index at all — so no combination of name, state, and technology
-   * filters keeps it inside the 30s budget (measured 2026-08-13: `'%Tele%'`
-   * grouped by hoconum took 45s, `'%Comcast%'` 44s, and the four-column group
-   * this replaces 87s, while the same predicates ungrouped answer in about a
-   * second). What that costs is completeness, and `scanTruncated` is how the
-   * caller learns of it: a bounded window of raw rows cannot see every matching
-   * holding company, and the true match count needs the grouping that does not
-   * work. The mirror reads all matching filing combinations.
-   *
-   * The window decides *which* companies come back and nothing else. Every
-   * attribute of a returned company is resolved from the whole corpus by
-   * {@link providerFootprints}, because a window drawn from block-level rows
-   * covers a large carrier's blocks far more thinly than its states and
-   * technologies, and reporting what such a window happened to contain as the
-   * company's footprint understates it without saying so.
-   */
+  /** Match filing rows before grouping. Filters never narrow a company's national footprint. */
   async searchProviders(
-    options: ProviderSearchFilters & {
-      limit?: number;
-      offset?: number;
-    },
+    options: ProviderSearchFilters & { limit?: number; offset?: number },
     ctx: Context,
   ): Promise<ProviderSearchResult> {
-    const callerSignal = ctx.signal;
-    const budget = AbortSignal.timeout(TIMEOUT_MS);
-    ctx = { ...ctx, signal: AbortSignal.any([callerSignal, budget]) };
-    try {
-      const scanRowCap = PROVIDER_SEARCH_SCAN_ROWS;
-      let rows = await this.fromMirror(ctx, 'provider-dimension', (m) =>
-        m.searchProviders({ ...options, rowLimit: MAX_PROVIDER_SEARCH_ROWS, signal: ctx.signal }),
-      );
-      const mirrored = rows !== undefined;
-      if (!rows) {
-        const conditions: string[] = [];
-        if (options.nameSearch?.trim()) {
-          conditions.push(
-            `contains(unaccent(upper(holdingcompanyname)),'${soqlContainsFragment(options.nameSearch)}')`,
-          );
-        }
-        if (options.state) {
-          conditions.push(`stateabbr='${options.state}'`);
-        }
-        if (options.techCodes?.length) {
-          const techList = options.techCodes.map((t) => `'${t}'`).join(',');
-          conditions.push(`techcode IN (${techList})`);
-        }
-        if (options.countyFips) {
-          conditions.push(
-            `blockcode >= '${options.countyFips}' AND blockcode < '${prefixUpperBound(options.countyFips)}'`,
-          );
-        }
-        if (options.market) conditions.push(`${options.market}='1'`);
-
-        // Identity only: the state and technology columns are filtered on but not
-        // selected, since the footprint pass supersedes anything read off them.
-        const url = this.buildUrl(DATASET_IDS.DEPLOYMENT, {
-          $select: 'hoconum,holdingcompanyname',
-          ...(conditions.length > 0 ? { $where: conditions.join(' AND ') } : {}),
-          $limit: PROVIDER_SEARCH_SCAN_ROWS,
-        });
-
-        rows = await this.fetchJson<RawProviderRow>(url, ctx, {
-          timeoutError: searchTimeoutError,
-        });
+    ctx.signal.throwIfAborted();
+    const mirrored = await this.fromMirror(ctx, 'provider-dimension', (m) =>
+      m.searchProviders({ ...options, rowLimit: MAX_PROVIDER_SEARCH_ROWS, signal: ctx.signal }),
+    );
+    ctx.signal.throwIfAborted();
+    const matches = new Map<string, string>();
+    for (const row of mirrored ?? getProviderIndex().search(options)) {
+      if (row.hoconum && !matches.has(row.hoconum)) {
+        matches.set(row.hoconum, row.holdingcompanyname ?? '');
       }
-
-      /*
-       * The window is read for identity alone — which holding companies match —
-       * so only the first name seen for a hoconum is kept. Whichever row that is,
-       * it satisfied the search's own `$where`, which is what makes it the right
-       * name to show against a name search.
-       */
-      const byHoconum = new Map<string, string>();
-      for (const r of rows) {
-        const hoc = r.hoconum ?? '';
-        if (!hoc || byHoconum.has(hoc)) continue;
-        byHoconum.set(hoc, r.holdingcompanyname ?? '');
-      }
-
-      const matches = Array.from(byHoconum, ([hoconum, holdingCompanyName]) => ({
-        hoconum,
-        holdingCompanyName,
-      }));
-      matches.sort((a, b) => a.hoconum.localeCompare(b.hoconum));
-      const offset = options.offset ?? 0;
-      const page = matches.slice(offset, offset + (options.limit ?? 50));
-      const footprints = await this.providerFootprints(
-        page.map((e) => e.hoconum),
-        ctx,
-      );
-
-      return {
-        matched: matches.length,
-        providers: page.map((entry) => {
-          // A hoconum with no deployment rows has an empty footprint, which is
-          // what an absent map entry means and what the live path returns for it.
-          const footprint = footprints.get(entry.hoconum);
-          return {
-            hoconum: entry.hoconum,
-            holdingCompanyName: entry.holdingCompanyName,
-            statesServed: footprint?.states ?? [],
-            techCodes: footprint?.techs ?? [],
-          };
-        }),
-        scanRowCap,
-        // A short read is the end of the match; a full one only proves the window filled.
-        scanTruncated: !mirrored && rows.length >= scanRowCap,
-      };
-    } catch (error) {
-      if (budget.aborted && !callerSignal.aborted) throw searchTimeoutError();
-      throw error;
     }
+    const offset = options.offset ?? 0;
+    const page = [...matches]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(offset, offset + (options.limit ?? 50));
+    if (!page.length) return { matched: matches.size, providers: [] };
+    const local =
+      mirrored &&
+      (await this.fromMirror(ctx, 'provider-dimension', (m) =>
+        m.providerFootprints(page.map(([hoconum]) => hoconum)),
+      ));
+    ctx.signal.throwIfAborted();
+    return {
+      matched: matches.size,
+      providers: page.map(([hoconum, holdingCompanyName]) => {
+        // A matched deployment always has a state and a technology.
+        const mirroredFootprint = local?.get(hoconum);
+        const footprint =
+          mirroredFootprint?.states.length && mirroredFootprint.techs.length
+            ? mirroredFootprint
+            : getProviderIndex().footprints.get(hoconum);
+        if (!footprint) {
+          throw serviceUnavailable(
+            'The June 2021 provider indexes disagree. Check the local Form 477 mirror.',
+          );
+        }
+        return {
+          hoconum,
+          holdingCompanyName,
+          statesServed: [...footprint.states],
+          techCodes: [...footprint.techs],
+        };
+      }),
+    };
   }
-
   /**
    * Fetches the national profile for one holding company at a Form 477 filing
    * date: its name from that filing's deployment table, its covered population
@@ -1328,52 +1133,25 @@ export class OpenDataService {
     };
   }
 
-  /**
-   * Resolves holding company numbers to names, one indexed point query each.
-   *
-   * The deployment table is the only one carrying holding-company names, and it
-   * offers no shape that returns many of them in one pass: `$group` over it is
-   * bounded by matching rows rather than by the key list (5.2s for 25 keys,
-   * 44s for one large carrier — measured 2026-08-13), and an ungrouped
-   * `hoconum IN (…)` window fills with whichever company has the most block
-   * rows. A point query per hoconum is indexed and sub-second, so a page
-   * resolves in about a second with {@link PROVIDER_NAME_CONCURRENCY} in
-   * flight. Failed lookups are recorded in unavailableIds so callers can keep
-   * the primary result and distinguish an unavailable name from a missing one.
-   */
+  /** Resolve directory names locally. An unavailable index leaves membership intact. */
   async getProviderNames(
     hoconums: string[],
     ctx: Context,
     unavailableIds = new Set<string>(),
   ): Promise<Map<string, string>> {
     ctx.signal.throwIfAborted();
-    const availability = { callerSignal: ctx.signal, unavailableIds };
     const names = new Map<string, string>();
-    // These values arrive from upstream JSON and are interpolated into SoQL.
-    // The column is numeric, so anything else is not a hoconum.
-    const pending = hoconums.filter((h) => /^\d+$/.test(h));
-
-    const resolve = async (): Promise<void> => {
-      for (let hoconum = pending.pop(); hoconum !== undefined; hoconum = pending.pop()) {
-        const url = this.buildUrl(DATASET_IDS.DEPLOYMENT, {
-          $select: 'hoconum,holdingcompanyname',
-          $where: `hoconum='${hoconum}'`,
-          $limit: 1,
-        });
-        const rows = await readOptionalNames(
-          () => this.fetchJson<RawProviderRow>(url, ctx),
-          [hoconum],
-          availability,
-          ctx.signal,
-        );
-        const name = rows?.[0]?.holdingcompanyname;
-        if (name) names.set(hoconum, name);
-      }
-    };
-
-    await Promise.all(
-      Array.from({ length: Math.min(PROVIDER_NAME_CONCURRENCY, pending.length) }, resolve),
+    if (!hoconums.length) return names;
+    const index = await readOptionalNames(
+      async () => getProviderIndex().names,
+      hoconums,
+      { callerSignal: ctx.signal, unavailableIds },
+      ctx.signal,
     );
+    for (const id of hoconums) {
+      const name = index?.get(id);
+      if (name) names.set(id, name);
+    }
     return names;
   }
 }

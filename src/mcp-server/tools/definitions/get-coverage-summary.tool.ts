@@ -5,6 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import {
   AREA_FILING_DATES_OLDEST_FIRST,
   type AreaFilingDate,
@@ -88,7 +89,7 @@ function toHistoryRow(asOfDate: AreaFilingDate, filtered: AreaSegment[]) {
 export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
   title: 'Get Broadband Coverage Summary',
   description:
-    'Returns a broadband coverage summary for a geography — population with zero, one, two, or three-plus providers at a given speed threshold, split by urban/rural and tribal/non-tribal segments. The primary tool for digital divide and equity analysis. Supports state, county, congressional district, census place, CBSA (metro area), tribal area, and national level. Set include_history=true to also return chronological coverage totals across all ten Form 477 filings (December 2016 to June 2021). Historical FCC Form 477 filings support population screening; they cannot establish current BEAD eligibility or address service.',
+    'Returns a broadband coverage summary for a geography — population with zero, one, two, or three-plus providers at a given speed threshold, split by urban/rural and tribal/non-tribal segments. The primary tool for digital divide and equity analysis. Supports state, county, congressional district, census place, CBSA (metro area), tribal area, and national level. Set include_history=true to also return chronological coverage totals across all ten Form 477 filings (December 2016 to June 2021). Historical FCC Form 477 filings support population screening; they cannot establish current BEAD eligibility or address service. For BDC location counts, use fcc_get_current_availability with 2020 GEOIDs when that tool is listed.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -315,18 +316,9 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
     });
 
     const service = getOpenDataService();
-    const deadline = new AbortController();
-    const timer = setTimeout(
-      () =>
-        deadline.abort(
-          ctx.fail(
-            'coverage_timeout',
-            'FCC coverage reads exceeded their shared 48 second deadline.',
-          ),
-        ),
-      48_000,
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail('coverage_timeout', 'FCC coverage reads exceeded their shared 48 second deadline.'),
     );
-    const requestCtx = { ...ctx, signal: AbortSignal.any([ctx.signal, deadline.signal]) };
     const areaQuery = {
       asOfDate: input.as_of_date,
       geographyType: input.geography_type,
@@ -559,13 +551,11 @@ export const getCoverageSummaryTool = tool('fcc_get_coverage_summary', {
         ...(historyUnavailableDates && { historyUnavailableDates }),
       };
     } catch (error) {
-      if (ctx.signal.aborted) throw error;
-      if (deadline.signal.aborted) throw deadline.signal.reason;
+      ctx.signal.throwIfAborted();
+      requestCtx.signal.throwIfAborted();
       throw error;
     } finally {
-      clearTimeout(timer);
       if (historyTimer !== undefined) clearTimeout(historyTimer);
-      deadline.abort();
       historyDeadline?.abort();
     }
   },

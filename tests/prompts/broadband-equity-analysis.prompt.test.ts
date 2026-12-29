@@ -18,7 +18,9 @@ describe('broadband_equity_analysis', () => {
     expect(content.text).toContain('all fixed wireless');
     expect(content.text).toContain('county_fips');
     expect(content.text).toContain('market: "consumer"');
-    expect(content.text).toContain('disclose any truncated live search');
+    expect(content.text).not.toContain('truncated live search');
+    expect(content.text).toContain('totalCount');
+    expect(content.text).toContain('national footprints');
     expect(content.text).toContain('cannot establish current BEAD eligibility or address service');
     expect(content.text).not.toContain('Identify BEAD-eligible locations');
   });
@@ -47,7 +49,13 @@ describe('broadband_equity_analysis', () => {
       expect(content.text).not.toContain(
         'Block offerings and provider profiles describe the network as of June 2021',
       );
-      expect(content.text).toContain('not queryable row-by-row via this server');
+      expect(content.text).not.toContain('bulk download only');
+      expect(content.text).toContain('fcc_search_availability with the same as_of_date');
+      expect(content.text).toContain('2010');
+      expect(content.text).toContain('fcc_get_current_availability is listed');
+      expect(content.text).toContain('boundaryBlocks2020');
+      expect(content.text).toContain('filingDate and releaseDate');
+      expect(content.text).toContain('separate from Form 477 population');
       expect(content.text).toContain('### Step 5');
     },
   );

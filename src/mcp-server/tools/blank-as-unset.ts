@@ -5,6 +5,9 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 
+/** Only fields wrapped below accept blanks. A blank numeric limit must still fail. */
+export const toolInputOptions = { blankAsUnset: false } as const;
+
 /**
  * Maps `""` to `undefined` before parsing so optional string/enum inputs from
  * form clients resolve to `undefined` or their inner `.default()` without

@@ -5,7 +5,6 @@
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareAreasTool } from '@/mcp-server/tools/definitions/compare-areas.tool.js';
 import { findUnderservedTool } from '@/mcp-server/tools/definitions/find-underserved.tool.js';
@@ -20,6 +19,7 @@ import {
 } from '@/services/open-data/area-filing-periods.js';
 import { Form477Mirror } from '@/services/open-data/mirror/form477-mirror.js';
 import { initOpenDataService } from '@/services/open-data/open-data-service.js';
+import { runToolContract } from './run-tool-contract.js';
 
 describe('historical Area Table tools', () => {
   beforeEach(() => {

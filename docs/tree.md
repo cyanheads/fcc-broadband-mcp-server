@@ -1,6 +1,6 @@
 # fcc-broadband-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 10:31:08
+Generated on: 2026-12-29 04:14:45
 
 ```text
 fcc-broadband-mcp-server/
@@ -23,6 +23,8 @@ fcc-broadband-mcp-server/
 ├── .vscode/
 │   ├── extensions.json
 │   └── settings.json
+├── assets/
+│   └── providers-2021-06.json.gz
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
@@ -136,13 +138,14 @@ fcc-broadband-mcp-server/
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
 │   ├── devcheck.ts
+│   ├── fcc-bdc-index.ts
 │   ├── fcc-mirror-init.ts
 │   ├── fcc-mirror-verify.ts
+│   ├── generate-provider-index.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -167,6 +170,7 @@ fcc-broadband-mcp-server/
 │   │       │   ├── find-underserved.tool.ts
 │   │       │   ├── geocode-block.tool.ts
 │   │       │   ├── get-coverage-summary.tool.ts
+│   │       │   ├── get-current-availability.tool.ts
 │   │       │   ├── get-provider.tool.ts
 │   │       │   ├── index.ts
 │   │       │   ├── list-downloads.tool.ts
@@ -181,22 +185,26 @@ fcc-broadband-mcp-server/
 │   │   │   ├── bdc-api-service.ts
 │   │   │   └── types.ts
 │   │   ├── geo-api/
+│   │   │   ├── census-geocoder.ts
 │   │   │   ├── geo-api-service.ts
 │   │   │   └── types.ts
-│   │   └── open-data/
-│   │       ├── mirror/
-│   │       │   ├── csv.ts
-│   │       │   ├── form477-mirror.ts
-│   │       │   ├── ingest.ts
-│   │       │   ├── provider-alias-repair.ts
-│   │       │   ├── state-fips.ts
-│   │       │   └── stores.ts
-│   │       ├── area-filing-periods.ts
-│   │       ├── area-filters.ts
-│   │       ├── name-fold.ts
-│   │       ├── name-lookup.ts
-│   │       ├── open-data-service.ts
-│   │       └── types.ts
+│   │   ├── open-data/
+│   │   │   ├── mirror/
+│   │   │   │   ├── csv.ts
+│   │   │   │   ├── form477-mirror.ts
+│   │   │   │   ├── ingest.ts
+│   │   │   │   ├── provider-alias-repair.ts
+│   │   │   │   ├── state-fips.ts
+│   │   │   │   └── stores.ts
+│   │   │   ├── area-filing-periods.ts
+│   │   │   ├── area-filters.ts
+│   │   │   ├── name-fold.ts
+│   │   │   ├── name-lookup.ts
+│   │   │   ├── open-data-service.ts
+│   │   │   ├── provider-index.ts
+│   │   │   └── types.ts
+│   │   ├── current-availability.ts
+│   │   └── fcc-deadline.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -207,6 +215,7 @@ fcc-broadband-mcp-server/
 │   │   ├── geography-summary.resource.test.ts
 │   │   └── providers-list.resource.test.ts
 │   ├── scripts/
+│   │   ├── fcc-bdc-index.test.ts
 │   │   └── fcc-mirror-verify.test.ts
 │   ├── services/
 │   │   ├── bdc-api/
@@ -230,16 +239,19 @@ fcc-broadband-mcp-server/
 │   │   ├── bdc-manifest-contract.test.ts
 │   │   ├── blank-as-unset.test.ts
 │   │   ├── compare-areas.tool.test.ts
+│   │   ├── fcc-deadline.test.ts
 │   │   ├── find-underserved.tool.test.ts
 │   │   ├── geocode-backend-contract.test.ts
 │   │   ├── geocode-block.tool.test.ts
 │   │   ├── get-coverage-summary.tool.test.ts
+│   │   ├── get-current-availability.tool.test.ts
 │   │   ├── get-provider.tool.test.ts
 │   │   ├── input-pipeline.test.ts
 │   │   ├── list-downloads.tool.test.ts
 │   │   ├── list-filing-periods.tool.test.ts
 │   │   ├── nation-geography.test.ts
 │   │   ├── page-limit-modes.test.ts
+│   │   ├── run-tool-contract.ts
 │   │   ├── search-availability.tool.test.ts
 │   │   ├── search-geographies.tool.test.ts
 │   │   ├── search-providers.tool.test.ts

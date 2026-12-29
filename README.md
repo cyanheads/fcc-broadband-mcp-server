@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/fcc-broadband-mcp-server</h1>
   <p><b>Access FCC broadband availability, coverage analysis, and digital divide data for US geographies and census blocks via MCP. STDIO or Streamable HTTP.</b>
-  <div>10 Tools • 2 Resources • 1 Prompt • 1 Skill</div>
+  <div>11 Tools • 2 Resources • 1 Prompt • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/fcc-broadband-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/fcc-broadband-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/fcc-broadband-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/fcc-broadband-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/fcc-broadband-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/fcc-broadband-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,31 +29,34 @@
 
 ## Overview
 
-FCC broadband data from Form 477 and the Broadband Data Collection (June 2022 onward). Geocode coordinates to census blocks, look up June 2021 ISP offerings and advertised speeds across one or up to 100 blocks, and summarize, compare, rank geographies, or inspect national provider profiles across Form 477 filings from December 2016 through June 2021.
+Look up broadband providers near a US address, compare historical coverage and rank gaps. Form 477 covers ten filings from December 2016 through June 2021. Its area statistics count people. The optional [fixed BDC index](#local-fixed-bdc-index) counts locations with reported offers in the newest locally indexed Broadband Data Collection release. Neither source confirms service at a specific address.
+
+Nine tools work out of the box. A completed BDC index enables `fcc_get_current_availability`. Separately, FCC credentials enable `fcc_list_downloads` and BDC dates in `fcc_list_filing_periods`.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `fcc_geocode_block` | Convert a lat/lon coordinate to a 2010-vintage census block FIPS code (plus intersecting boundary blocks when on a boundary), with county and state identifiers |
-| `fcc_search_availability` | List the providers and advertised speeds for one census block or up to 100 blocks, filtered by technology and speed |
+| `fcc_geocode_block` | Resolve a street address or coordinates to 2010 and, when available, 2020 census blocks |
+| `fcc_get_current_availability` | Read fixed BDC location counts and provider offerings for a 2020 state, county, tract or block with the local index |
+| `fcc_search_availability` | List offerings and advertised consumer speeds across up to 100 blocks in one Form 477 filing |
 | `fcc_search_geographies` | Find state, county, congressional district, place, CBSA, and tribal GEOIDs by name for a Form 477 filing year |
 | `fcc_get_coverage_summary` | Population by provider count for one geography, split by urban/rural and tribal/non-tribal, with optional ten-filing history |
 | `fcc_compare_areas` | Rank coverage across several geographies of the same type, worst first, with optional urban/rural and tribal filters |
 | `fcc_find_underserved` | Rank the most underserved areas in a state or nationwide by unserved population or share |
-| `fcc_search_providers` | Search holding companies by name, state, county, market, and technology; returns `hoconum` identifiers |
+| `fcc_search_providers` | Search June 2021 holding companies by name, state, county, market, and technology; returns `hoconum` identifiers |
 | `fcc_get_provider` | National coverage profile for one holding company across Form 477 filings: technologies, all-technology and per-technology population per speed tier |
-| `fcc_list_filing_periods` | List Form 477 filing periods, which ones support Area Table and provider-profile queries, and BDC as-of dates |
+| `fcc_list_filing_periods` | Find supported Form 477 filings and, with credentials, BDC bulk-file dates |
 | `fcc_list_downloads` | List BDC bulk data files for one as-of date |
 
 ### Resources
 
 | Resource | Description |
 |:---|:---|
-| `fcc-broadband://geography/{type}/{id}/summary` | Coverage summary for one geography at 25 Mbps |
+| `fcc-broadband://geography/{type}/{id}/summary` | June 2021 coverage at 25/3 Mbps including satellite |
 | `fcc-broadband://providers/list/{offset}` | One page of the Form 477 holding-company directory, 25 entries per page |
 
-Resource data is also reachable through tools: `fcc_get_coverage_summary` for geographies, `fcc_search_providers` for holding companies.
+For terrestrial coverage, use `fcc_get_coverage_summary`. For companies present only in deployment filings, use `fcc_search_providers`.
 
 ### Prompts
 
@@ -63,23 +66,33 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 
 ### Skill
 
-[`fcc-broadband-guide`](./skills/fcc-broadband-guide/SKILL.md) covers geography and holding-company identifier chains, comparable population scopes, and sampling limits. It ships with plugin installs, npm, Docker, and the desktop bundle, and is available over MCP at `skill://fcc-broadband-guide/SKILL.md`.
+[`fcc-broadband-guide`](./skills/fcc-broadband-guide/SKILL.md) covers block boundaries, provider identifiers and how to compare coverage across filings. It ships with plugin installs, npm, Docker, and the desktop bundle, and is available over MCP at `skill://fcc-broadband-guide/SKILL.md`.
 
 ## Capability reference
 
 ### `fcc_geocode_block` <sub>tool</sub>
 
-- `latitude` and `longitude` in decimal degrees, resolved against 2010 census boundaries (`showall=true`) through the FCC Geo API
-- Returns `blockFips` (15 digits, ready for `fcc_search_availability`), optional `boundaryBlocks` when the coordinate lies on a boundary shared by two or more blocks (with `blockFips` first, plus a `notice` advising callers to pass `boundaryBlocks` as `block_fips` to `fcc_search_availability`; boundary blocks may span counties or states while county and state fields describe `blockFips`), `censusVintage`, `countyFips`, `countyName`, `stateFips`, `stateCode`, and `stateName`
-- Coordinates over water or outside US coverage fail as `block_not_found`. Timeouts across headers and body reads within the shared 35-second retry deadline fail as `geo_timeout` (retryable); structured FCC backend faults fail as `geo_backend_unavailable` with guidance to retry later; HTML responses fail as service unavailable and invalid JSON fails as a non-retryable serialization error
+- Supply either `latitude` and `longitude` in decimal degrees or a US street `address` (up to 100 UTF-16 code units after trimming). Addresses go to the [Census Geocoder](https://geocoding.geo.census.gov/) for a street-range estimate. Check the returned `matchedAddress`, `latitude` and `longitude`. Coordinates go directly to the FCC Geo API
+- Pass `blockFips` or all `boundaryBlocks` (2010) to `fcc_search_availability`. County and state fields describe the primary 2010 block. For BDC, use `blockFips2020` or query each member of `boundaryBlocks2020` separately. A missing 2020 lookup leaves the 2010 result intact
+- For `ambiguous_address`, resubmit one candidate's coordinates alone. For `address_not_found`, include city and state or ZIP and avoid PO boxes. Check coordinates for `block_not_found`. Retry `geo_timeout`, `geo_backend_unavailable` and transient `census_geocoder_unavailable` errors later
+
+---
+
+### `fcc_get_current_availability` <sub>tool</sub>
+
+- Use a 2020 Census `geography_type` and `geography_id` with leading zeros. State, county, tract and block IDs take 2, 5, 11 and 15 digits respectively. For example, `{"geography_type":"county","geography_id":"54103"}` returns Wetzel County, WV. Check `filingDate` and `releaseDate` for freshness
+- `locations.total` counts each location with any filed offer once. Its best single low-latency offer on technology 10, 40, 50, 71 or 72 determines its tier, including business-only offers. `served` requires 100/20 Mbps, `underserved` at least 25/3 below that tier. The rest are `unserved`
+- `technology` filters only `providers`. Omit it for all technologies or pass one or more string codes from 0 (Other), 10, 40, 50, 60, 61, 70, 71 and 72. Follow `nextOffset` with unchanged filters (default 25 rows, cap 200). An empty page retains location counts. `geography_not_found` means there are no indexed records for the GEOID
+- Each provider ID (`hoconum`), brand and technology row counts distinct locations. Rows can overlap. Speed maxima and the low-latency, residential and business flags can come from different offers. Try the ID in `fcc_get_provider` for historical context, though a Form 477 profile may be absent
 
 ---
 
 ### `fcc_search_availability` <sub>tool</sub>
 
+- `as_of_date` selects one of ten Form 477 filings (default June 2021). For example, `{"block_fips":"541030307002015","as_of_date":"2018-12-31"}`. Use the same date and filters with `remainingBlocks`. Compare companies by `hoconum` as names can change
 - `block_fips` accepts one 15-digit 2010-vintage census block FIPS code or a non-empty array of them (such as `boundaryBlocks` from `fcc_geocode_block`). Duplicates are collapsed preserving request order; up to 100 distinct blocks are read per call, with overflow returned in `remainingBlocks`. `tech_filter` (Form 477 technology codes), `min_speed_down` (Mbps), and `consumer` (`true` consumer, `false` business) narrow the rows
 - Returns `blocks[]` (`{ blockFips, totalProviders, hasFiling }` in request order), optional top-level `blockFips` (present only when one distinct block was requested), and `providers[]` in deterministic order across live (`$order=:id`, `$limit=50000`) and mirror paths. Each offering carries `blockFips`, a Form 477 filing number (`providerId`), optional FCC Registration Number (`frn`) and doing-business-as name (`dbaName`), `hoconum`, `techCode` / `techLabel`, `maxDownloadMbps`, `maxUploadMbps`, `consumer`, and `business`. Filing numbers and FRNs are strings that preserve leading zeros
-- `totalProviders` counts distinct holding-company numbers across all read blocks after filtering. Filed names and individual offerings are preserved. An unfiltered call where no queried block has any FCC filing fails as `block_not_found`. Filtered queries with zero matches — and multi-block calls with unfiled blocks — return a `notice` distinguishing unfiled blocks from filtered-out offerings
+- `totalProviders` counts distinct holding-company numbers across all read blocks after filtering. Filed names and individual offerings are preserved. An unfiltered call with no filings fails as `block_not_found` unless `remainingBlocks` is present. Filtered queries with zero matches — and multi-block calls with unfiled blocks — return a `notice` distinguishing unfiled blocks from filtered-out offerings
 - `speedBasis: "consumer"` identifies advertised consumer bandwidth, including on filings that also serve businesses. Business-only offerings return `"not_reported"`. The two numeric FCC columns and `min_speed_down` refer to consumer bandwidth
 
 ---
@@ -125,22 +138,22 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 ### `fcc_search_providers` <sub>tool</sub>
 
 - `name_search` (literal substring folding case, accents, curly quotes, dash variants, and repeated whitespace while keeping `%` and `_` literal; abbreviations are not expanded, so `Saint Louis` misses `St. Louis`), `state` (case-insensitive 2-letter USPS code), `county_fips`, `market` (`consumer` or `business`), and `tech_filter` are optional and must hold on the same filing. The default page is 50 providers and the cap is 200. Start `offset` at 0 and follow `nextOffset`. Unknown USPS state or territory codes fail as `unknown_state` before querying
-- Deduplicated holding companies with `hoconum`, `holdingCompanyName`, and national `statesServed` / `techCodes` that the filters never narrow. No match returns an empty list with a `notice`; a live search over its 30-second budget fails as `live_search_timeout`
-- A full-corpus mirror (`FCC_MIRROR_ENABLED=true`) pages the complete matching company set in `hoconum` order and reports `totalCount`. Against the live API, `scanTruncated: true` marks a sample and withholds `totalCount`; continuation covers only the sampled set, which can change between calls
+- June 2021 only. Results include the matching filed name, `hoconum` and national `statesServed` and `techCodes`. One matching filing establishes county presence
+- The full mirror or bundled index supplies complete results in `hoconum` order. `totalFound` counts this page and `totalCount` covers all matches. An empty page carries a notice
 
 ---
 
 ### `fcc_get_provider` <sub>tool</sub>
 
 - `hoconum` (digits only) from `fcc_search_providers` or the providers directory resource; optional `as_of_date` selects any of the ten Form 477 filings (`2016-12-31`–`2021-06-30`, default `2021-06-30`), querying that filing's paired Provider and Deployment Tables. June 2021 uses the local mirror when enabled and covered; earlier filings query FCC Open Data live and carry a provider-scoped `vintageNotice` before December 2020
-- `speedTierPopulation` gives national all-technology download-tier counts (`d_1` labeled `"0.2 Mbps or any"` through `d_8` `"1000 Mbps"`) and `uploadSpeedTierPopulation` gives upload-tier counts (`u_1` `"0.2 Mbps or any"` through `u_9` `"1000 Mbps"`). `technologyPopulation` adds per-technology download and upload tiers aligned 1:1 with `techCodes`, excluding FCC rollup rows (`all`, `adsl`, `cable`, `other`); per-technology rows overlap geographically and must not be summed across technologies. Each direction counts people separately, so the two counts cannot establish how many people meet a paired speed threshold. Profiles without reported population tiers carry block lookup guidance (noting June 2021 scope for `fcc_search_availability` on historical filings). The response also includes `techCodes` and `techLabels`. Failures include `provider_not_found` and `live_provider_timeout` after the 30-second live query budget
+- `speedTierPopulation` gives national all-technology download-tier counts (`d_1` labeled `"0.2 Mbps or any"` through `d_8` `"1000 Mbps"`) and `uploadSpeedTierPopulation` gives upload-tier counts (`u_1` `"0.2 Mbps or any"` through `u_9` `"1000 Mbps"`). `technologyPopulation` adds per-technology download and upload tiers aligned 1:1 with `techCodes`, excluding FCC rollup rows (`all`, `adsl`, `cable`, `other`); per-technology rows overlap geographically and must not be summed across technologies. Each direction counts people separately, so the two counts cannot establish how many people meet a paired speed threshold. Profiles without reported population tiers carry block lookup guidance for `fcc_search_availability` at the same date. The response also includes `techCodes` and `techLabels`. Failures include `provider_not_found` and `live_provider_timeout` after the 30-second live query budget
 
 ---
 
 ### `fcc_list_filing_periods` <sub>tool</sub>
 
 - Lists the Form 477 snapshots served here through June 2021. The FCC also collected later Form 477 filings. With credentials, `include_bdc: true` adds BDC dates and their published `dataType`
-- `periods` newest first, each with `asOfDate` and `source` (`form477` or `bdc`), plus `form477Count`, `bdcCount`, and `hasBdcCredentials`. Form 477 entries with `areaCoverageAvailable: true` are the ten dates (`2016-12-31`–`2021-06-30`) supported across both the three Area Table tools and `fcc_get_provider`. BDC entries omit that flag. Missing credentials leave `bdcCount` at 0
+- `periods` newest first, each with `asOfDate` and `source` (`form477` or `bdc`), plus `form477Count`, `bdcCount`, and `hasBdcCredentials`. Form 477 entries with `areaCoverageAvailable: true` are the ten dates (`2016-12-31`–`2021-06-30`) supported across the three area tools, `fcc_search_geographies`, `fcc_search_availability` and `fcc_get_provider`. BDC entries omit that flag. Missing credentials leave `bdcCount` at 0
 
 ---
 
@@ -156,21 +169,21 @@ Resource data is also reachable through tools: `fcc_get_coverage_summary` for ge
 ### `fcc-broadband://geography/{type}/{id}/summary` <sub>resource</sub>
 
 - `type` takes the seven `fcc_get_coverage_summary` geography types. Tribal IDs use four digits followed by `R` or `T`. Use `0` for the nation. A national URI with another ID returns the national result and identifies the ignored ID
-- Fixed at June 2021, 25/3 Mbps, and satellite-inclusive `acfosw`. Returns `population`, the three percentages, and `segments` as `application/json`. Missing rows name the `2021-06-30` (June 2021) filing, note IDs can differ across filings, and point to `fcc_search_geographies` with `as_of_date="2021-06-30"` or `fcc_get_coverage_summary` for earlier filings
+- Fixed at June 2021, 25/3 Mbps, and satellite-inclusive `acfosw`. Returns `techFilter: "acfosw"`, `speedDownMbps: 25`, `population`, the three percentages, and `segments` as `application/json`. Missing rows name the `2021-06-30` (June 2021) filing, note IDs can differ across filings, and point to `fcc_search_geographies` with `as_of_date="2021-06-30"` or `fcc_get_coverage_summary` for earlier filings
 
 ---
 
 ### `fcc-broadband://providers/list/{offset}` <sub>resource</sub>
 
 - `offset` pages the directory 25 entries at a time in `hoconum` order; start at `0` and follow `nextOffset`
-- Entries carry `hoconum` and, when resolved, `holdingCompanyName`. The directory total counts companies with a national all-technology population row. To find companies that appear only in deployment filings, use `fcc_search_providers` with a full mirror
+- Entries carry `hoconum` and, when resolved, `holdingCompanyName`. The directory total counts companies with a national all-technology population row. To find companies that appear only in deployment filings, use `fcc_search_providers`
 
 ---
 
 ### `broadband_equity_analysis` <sub>prompt</sub>
 
 - Arguments: `region` (free text) and `focus` (`underserved`, `rural`, `tribal`, or `all`), both required
-- Returns one user message laying out a five-step analysis: baseline coverage, focus area, demographic cross-reference, provider landscape, and historical screening context
+- Returns one user message laying out a five-step analysis: baseline coverage, focus area, demographic cross-reference, provider landscape, and a separate check of newer BDC evidence
 
 ## Features
 
@@ -178,18 +191,16 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 FCC-specific:
 
-- Three FCC sources, all US government public-domain data: Form 477 on FCC Open Data (Socrata), the BDC Public Data API, and the FCC Geo API
-- Form 477 tools and resources work without credentials. Block availability, provider search, and resources use the June 2021 snapshot; the three area tools, geography search, and provider profiles accept the ten filings from December 2016 through June 2021. BDC data is available as bulk-file manifests. `fcc_list_downloads` is advertised to MCP clients when both `FCC_BDC_USERNAME` and `FCC_BDC_HASH_VALUE` are configured
+- Form 477 and geocoding require no credentials. The two resources and `fcc_search_providers` cover June 2021. The provider index ships with the server.
 - The area tools accept every nonempty alphabetical combination of `a` DSL, `c` cable, `f` fiber, `o` other, `s` satellite, and `w` fixed wireless. The default `acfow` excludes satellite; explicit `acfosw` includes it. Deployment tools use numeric technology codes instead
 - Area speed keys select download/upload pairs in Mbps: `0.2` → 0.2/0.2, `4` → 4/1, `10` → 10/1, `25` → 25/3 (default), `100` → 100/10, `250` → 250/25, and `1000` → 1000/100. Historical population aggregates cannot establish current BEAD eligibility or address service; the 100/10 tier does not establish 100/20 availability
 - The three area tools query pre-aggregated Area Tables, and `fcc_get_provider` queries the paired Provider and Deployment Tables, across the ten June and December filing dates from `2016-12-31` through `2021-06-30` (with `fcc_search_geographies` resolving lookup names in the requested filing year). Unsupported dates fail as `invalid_arguments`. Results before `2020-12-31` (and multi-filing coverage histories) carry a `vintageNotice` about comparing across that boundary
-- The optional local Form 477 mirror (`FCC_MIRROR_ENABLED=true`) serves covered June 2021 records from SQLite. Earlier Area Tables and historical provider profiles use FCC Open Data directly
+- The optional local Form 477 mirror (`FCC_MIRROR_ENABLED=true`) serves covered June 2021 records from SQLite. Earlier block offerings, Area Tables and historical provider profiles use FCC Open Data directly
 
 Agent-friendly output:
 
-- Filter echo: search, summary, and ranking tools return `appliedFilters`, and every Form 477 result carries `dataVintage`
-- Partial results say so: `scanTruncated` and `scanRowCap` flag a result drawn from a capped upstream scan (`fcc_search_providers`, `fcc_find_underserved`), and an empty match returns a `notice` instead of an error
-- Typed failures: reasons such as `block_not_found`, `invalid_geography_id_shape`, and `credentials_required`, each with a recovery hint
+- `fcc_search_availability` echoes the selected filing in `appliedFilters.asOfDate`. `fcc_find_underserved` flags a capped upstream scan with `scanTruncated` and `scanRowCap`
+- Required reads share a 48-second deadline for block and geography search, area tools, both resources and credentialed BDC requests. Retry `fcc_open_data_timeout`, `coverage_timeout` or `fcc_bdc_timeout` later. Optional area names can be missing even when coverage statistics succeed
 
 ## Getting started
 
@@ -255,7 +266,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - Optional: FCC BDC credentials for `fcc_list_downloads` and BDC filing periods. Generate a token at [broadbandmap.fcc.gov](https://broadbandmap.fcc.gov) under "Manage API Access".
 - Optional: a Socrata app token (`FCC_OPENDATA_APP_TOKEN`) for higher Form 477 rate limits.
 
@@ -295,7 +306,7 @@ cp .env.example .env
 | `FCC_OPENDATA_APP_TOKEN` | Socrata app token; raises FCC Open Data rate limits. | none |
 | `FCC_CLAMP_LIMITS` | Serve oversized page requests at the tool's cap and report the adjustment. Set `false` to advertise and enforce a strict maximum in the input schema. | `true` |
 | `FCC_MIRROR_ENABLED` | Serve covered June 2021 Form 477 data from the local SQLite mirror. | `false` |
-| `FCC_MIRROR_PATH` | Directory holding the mirror SQLite files. | `data/fcc-mirror` |
+| `FCC_MIRROR_PATH` | Directory holding the Form 477 mirror and independent BDC SQLite index. | `data/fcc-mirror` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `stateless` |
@@ -351,6 +362,27 @@ docker run --rm -p 3010:3010 fcc-broadband-mcp-server
 
 The Dockerfile defaults to HTTP transport and stateless session mode, logging to `/var/log/fcc-broadband-mcp-server`. OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them. The image also ships the mirror scripts and a writable `data/` directory.
 
+### Local fixed BDC index
+
+Build outside the server process with Bun and the DuckDB CLI (tested with 1.3.2) on `PATH`. Install DuckDB's SQLite extension first. Run the build from a checkout with dependencies installed or from the installed npm package root.
+
+```sh
+duckdb -c 'INSTALL sqlite'
+export FCC_MIRROR_PATH="$PWD/data/fcc-mirror"
+bun run bdc:index
+```
+
+The script chooses the newest FCC fixed BDC snapshot in [Virginia Tech's National Broadband Map Archive](https://broadband.cs.vt.edu/), verifies the Parquet file's size and SHA-256 against the [manifest](https://broadband.cs.vt.edu/metadata/manifests/manifest.json), and builds `bdc-YYYYMMDD_YYYYMMDD.sqlite` (filing date, revision date). Allow space for the cached download (8.46 GB for the June 2026 filing revised December 22), temporary files and the index.
+
+Set the same absolute `FCC_MIRROR_PATH` for the server and restart. Repeat the build and restart for newer releases. The server reads the newest complete local snapshot without FCC credentials or `FCC_MIRROR_ENABLED`. Bun and Node.js read the index with built-in SQLite.
+
+Docker ships without DuckDB. Build on the host and mount the directory containing the completed SQLite file so the container user can read it.
+
+```sh
+docker run --rm -p 127.0.0.1:3010:3010 \
+  -v "$FCC_MIRROR_PATH:/usr/src/app/data/fcc-mirror" fcc-broadband-mcp-server
+```
+
 ### Local Form 477 mirror
 
 The local SQLite mirror indexes the June 2021 Form 477 snapshot. The mirror is off by default. A full ingest pulls about 9 GB of source data and takes hours, so you can bootstrap just the states you query.
@@ -363,8 +395,8 @@ bun run mirror:verify                   # coverage, row counts, SQLite integrity
 
 Then set `FCC_MIRROR_ENABLED=true`. In Docker, run the same scripts with `docker exec <container> bun run mirror:init -- --states 11,53`. Run them from a source checkout or the image: the scripts import through the `@/` path alias, which an npm install does not map.
 
-- June 2021 block and state-scoped area queries use the mirror once the queried state is fully ingested. Provider search, provider summaries, and June 2021 area queries for `cbsa`, `tribal`, and `nation` require full coverage to serve locally.
-- Earlier Area Tables, historical provider profiles, and geography names use FCC Open Data. Geography discovery and area-tool name resolution query the requested filing year (default 2021). Coverage statistics remain available when a name lookup fails.
+- June 2021 block and state-scoped area queries use the mirror once the queried state is fully ingested. Provider summaries and area queries for `cbsa`, `tribal`, and `nation` require full coverage to serve locally. Provider search uses the bundled index whenever a full mirror cannot answer.
+- Earlier block offerings, Area Tables, historical provider profiles, and geography names use FCC Open Data. Geography discovery and area-tool name resolution query the requested filing year (default 2021). Coverage statistics remain available when a name lookup fails.
 - Existing mirror files gain `frn` and `dbaName` metadata as legacy offerings are read. Confirmed values and source blanks are saved locally. If FCC Open Data is temporarily unavailable, local offerings still return with a notice and the missing metadata can be retried on a later read.
 - `mirror:verify` reports the provider dimension as derived, alongside its row count and integrity check. Use the state roster and full-corpus marker to check coverage.
 - Provider names use a literal substring that folds case, accents, curly quotes, dash variants, and repeated whitespace while keeping `%` and `_` literal, including punctuation and interior fragments such as `mcast` in Comcast (abbreviations are not expanded). On an existing mirror, run `mirror:init` to rebuild filed aliases from local deployment rows and refresh the provider summary for upload tiers.
@@ -376,13 +408,15 @@ Then set `FCC_MIRROR_ENABLED=true`. In Docker, run the same scripts with `docker
 |:---|:---|
 | `src/index.ts` | `createApp()` entry point — registers tools, resources, and prompts and inits services. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Ten tools across FCC Open Data, the BDC API, and the Geo API. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and shared input and pagination helpers. |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). Geography summary and provider directory. |
 | `src/mcp-server/prompts` | Prompt definitions (`*.prompt.ts`). Broadband equity analysis prompt. |
 | `src/services/open-data` | FCC Open Data (Socrata) service for Form 477 deployment, area, and provider tables; `mirror/` holds the local SQLite mirror. |
 | `src/services/bdc-api` | BDC Public Data API service — authenticated filing periods and download manifests. |
-| `src/services/geo-api` | FCC Geo API service — lat/lon to census block FIPS. |
-| `scripts/` | Build, devcheck, and packaging scripts, plus `fcc-mirror-init.ts` / `fcc-mirror-verify.ts`. |
+| `src/services/geo-api` | Census address estimates and FCC Geo API block lookups. |
+| `src/services/current-availability.ts` | Local BDC snapshot discovery and queries. |
+| `assets/` | Bundled June 2021 provider index. |
+| `scripts/` | Build, checks, packaging, mirror management and index generation. |
 | `skills/` | Published broadband-analysis guide, also served as an MCP skill resource. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 

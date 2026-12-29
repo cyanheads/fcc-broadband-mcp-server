@@ -1,9 +1,7 @@
 /**
  * @fileoverview Tests for OpenDataService — live Socrata query plumbing:
  * timeout classification at the fetch choke point, retry behavior (issue #14),
- * the ungrouped windowed provider-search query shape and its sample disclosure
- * (issue #18), the paged holding-company directory and its point-query name
- * resolution (issues #4 and #26), complete-vs-truncated raw row scans behind
+ * local provider search, paged directory and name resolution, raw scans behind
  * getAreaStatsByType (issue #22), and the provider-summary query shape and
  * roll-up split behind getProviderSummary (issues #21 and #29).
  * @module tests/services/open-data/open-data-service.test
@@ -23,6 +21,7 @@ import {
 import type { Form477Mirror } from '@/services/open-data/mirror/form477-mirror.js';
 import { MAX_SCAN_ROWS } from '@/services/open-data/mirror/stores.js';
 import { OpenDataService } from '@/services/open-data/open-data-service.js';
+import * as providerIndex from '@/services/open-data/provider-index.js';
 import type {
   ProviderFootprint,
   RawAreaRow,
@@ -40,6 +39,67 @@ function makeService(mirror?: Form477Mirror): OpenDataService {
 }
 
 describe('OpenDataService sparse upstream records', () => {
+  it.each([
+    ['2016-12-31', 'b5f4-szwq'],
+    ['2017-06-30', '9r8r-g7ut'],
+    ['2017-12-31', 'pq3u-a6vs'],
+    ['2018-06-30', 'ehbi-rr4z'],
+    ['2018-12-31', 'kydr-hyy5'],
+    ['2019-06-30', 'c67e-jknh'],
+    ['2019-12-31', 'whue-6pnt'],
+    ['2020-06-30', 'pp56-kd4g'],
+    ['2020-12-31', 'hicn-aujz'],
+    ['2021-06-30', 'jdr4-3q4p'],
+  ] as const)('routes a %s block batch to the matching deployment table', async (asOfDate, id) => {
+    const deploymentByBlock = vi.fn(async () => undefined);
+    const service = makeService({ deploymentByBlock } as unknown as Form477Mirror);
+    const fetchMock = vi.fn(async (_url: string) =>
+      Response.json([
+        {
+          blockcode: '541030307002015',
+          techcode: '50',
+          consumer: '1',
+          maxaddown: '100',
+          holdingcompanyname: 'Neptune Holding US Corp.',
+          frn: '15784663',
+        },
+        { blockcode: '010010201001000', techcode: '50', consumer: '0', maxaddown: '0' },
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const filedBlocks = new Set<string>();
+    const rows = await service.getDeploymentByBlock(
+      ['010010201001000', '541030307002015', '010010201001000'],
+      { asOfDate, consumer: true, techCodes: ['50'], minSpeedDown: 100, filedBlocks },
+      createMockContext(),
+    );
+    expect(deploymentByBlock).toHaveBeenCalledTimes(asOfDate === '2021-06-30' ? 1 : 0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const url = new URL(fetchMock.mock.calls[0]![0]);
+    expect(url.pathname).toBe(`/resource/${id}.json`);
+    expect(url.searchParams.get('$where')).toBe(
+      "blockcode in ('010010201001000','541030307002015')",
+    );
+    expect(filedBlocks).toEqual(new Set(['010010201001000', '541030307002015']));
+    expect(rows).toMatchObject([
+      {
+        blockFips: '541030307002015',
+        holdingCompanyName: 'Neptune Holding US Corp.',
+        frn: '15784663',
+        maxDownloadMbps: 100,
+      },
+    ]);
+  });
+  it('serves June 2021 block rows from the mirror by default', async () => {
+    const deploymentByBlock = vi.fn(async () => [
+      { blockcode: '541030307002015', holdingcompanyname: 'Altice USA' },
+    ]);
+    const rows = await makeService({
+      deploymentByBlock,
+    } as unknown as Form477Mirror).getDeploymentByBlock('541030307002015', {}, createMockContext());
+    expect(rows).toMatchObject([{ holdingCompanyName: 'Altice USA' }]);
+    expect(deploymentByBlock).toHaveBeenCalledWith(['541030307002015']);
+  });
   it('retains successful name batches and marks failed IDs', async () => {
     const ids = Array.from({ length: 101 }, (_, i) => String(i).padStart(5, '0'));
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -198,26 +258,18 @@ describe('OpenDataService sparse upstream records', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('shares one provider search budget with footprint lookups and preserves timeout classification', async () => {
-    const budget = new AbortController();
-    const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(budget.signal);
-    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
-      if (new URL(String(input)).searchParams.has('$group')) {
-        budget.abort(new DOMException('Deadline', 'TimeoutError'));
-        init?.signal?.throwIfAborted();
-      }
-      return new Response('[{"hoconum":"130000","holdingcompanyname":"Carrier"}]');
-    });
+  it('serves complete provider searches and names without deployment requests', async () => {
+    const fetchMock = vi.fn(async () => Response.json([]));
     vi.stubGlobal('fetch', fetchMock);
-    try {
-      await expect(makeService().searchProviders({}, createMockContext())).rejects.toMatchObject({
-        code: JsonRpcErrorCode.Timeout,
-        data: { reason: 'live_search_timeout', retryable: false },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-    } finally {
-      spy.mockRestore();
-    }
+    const service = makeService();
+    const ctx = createMockContext();
+    const county = await service.searchProviders({ countyFips: '54103' }, ctx);
+    expect(county.matched).toBe(17);
+    expect(county.providers).toHaveLength(17);
+    expect(await service.getProviderNames(['130317'], ctx)).toEqual(
+      new Map([['130317', 'Comcast Corporation']]),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -569,53 +621,12 @@ function providerRows(count: number): RawProviderRow[] {
   }));
 }
 
-/**
- * fetch stub for the windowed provider search. `rowsFor` receives the `$limit`
- * the service actually asked for, so a test can fill the window exactly without
- * hard-coding its size.
- */
-function windowFetch(rowsFor: (limit: number) => RawProviderRow[]): ReturnType<typeof vi.fn> {
-  return vi.fn((url: string) => {
-    const limit = Number(new URL(url).searchParams.get('$limit') ?? '0');
-    return Promise.resolve(jsonResponse(JSON.stringify(rowsFor(limit))));
-  });
-}
-
-/**
- * Routes a provider search's two live query shapes: the identity window, which
- * carries no `$group`, and the per-hoconum footprint group. `footprints` is
- * keyed by hoconum, and a hoconum missing from it answers with no rows — the
- * shape a company absent from the deployment table produces.
- */
-function providerSearchFetch(options: {
-  windowRows: RawProviderRow[];
-  footprints: Record<string, RawProviderRow[]>;
-}): ReturnType<typeof vi.fn> {
-  return vi.fn((url: string) => {
-    const params = new URL(url).searchParams;
-    if (params.get('$group') === null) {
-      return Promise.resolve(jsonResponse(JSON.stringify(options.windowRows)));
-    }
-    const hoconum = /hoconum='([^']*)'/.exec(params.get('$where') ?? '')?.[1] ?? '';
-    return Promise.resolve(jsonResponse(JSON.stringify(options.footprints[hoconum] ?? [])));
-  });
-}
-
-/** Deployment rows in the shape a footprint group returns — state × technology pairs. */
-function footprintRows(states: string[], techs: string[]): RawProviderRow[] {
-  return states.flatMap((stateabbr) => techs.map((techcode) => ({ stateabbr, techcode })));
-}
-
 /** The mirror's footprint map, matching {@link providerRows}' one-state, one-technology shape. */
 function mirrorFootprints(hoconums: string[]): Map<string, ProviderFootprint> {
   return new Map(hoconums.map((hoconum) => [hoconum, { states: ['WA'], techs: ['50'] }]));
 }
 
-/**
- * Comcast's live June 2021 footprint (hoconum 130317), measured 2026-08-13:
- * 49 states and five technology codes. A 1,000-row search window over the
- * block-level deployment table exposes a strict subset of both.
- */
+/** Comcast's national June 2021 footprint, hoconum 130317. */
 const COMCAST_STATES = [
   'AL',
   'AR',
@@ -680,17 +691,6 @@ function directoryFetch(options: { hoconums: string[]; total: number }): ReturnT
   });
 }
 
-/** Answers a single-hoconum name point query from a hoconum → name fixture. */
-function nameFetch(byHoconum: Record<string, string>): ReturnType<typeof vi.fn> {
-  return vi.fn((url: string) => {
-    const hoconum = /hoconum='(\d+)'/.exec(new URL(url).searchParams.get('$where') ?? '')?.[1];
-    const name = hoconum ? byHoconum[hoconum] : undefined;
-    return Promise.resolve(
-      jsonResponse(JSON.stringify(name ? [{ hoconum, holdingcompanyname: name }] : [])),
-    );
-  });
-}
-
 /**
  * Routes getProviderSummary's two concurrent fetches by dataset id, since
  * Promise.all gives no call ordering to key a sequential mock off.
@@ -711,374 +711,70 @@ describe('OpenDataService', () => {
     vi.useRealTimers();
   });
 
-  describe('searchProviders live query shape', () => {
-    it('reads an unordered window of raw rows — no GROUP BY and no ORDER BY', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
-
-      await makeService().searchProviders(
-        { nameSearch: 'communications', limit: 50 },
-        createMockContext(),
-      );
-
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const url = new URL(fetchMock.mock.calls[0]?.[0] as string);
-      // Grouping is what could not complete inside the deadline (issue #18).
-      expect(url.searchParams.get('$group')).toBeNull();
-      // Ordering sorts every matching row before the window is taken, which
-      // collapses the page onto whichever holding company sorts first.
-      expect(url.searchParams.get('$order')).toBeNull();
-      // Identity only — the window says which companies matched, nothing about them.
-      expect(url.searchParams.get('$select')).toBe('hoconum,holdingcompanyname');
-      // A fixed row window, not a multiple of the caller's provider limit.
-      expect(Number(url.searchParams.get('$limit'))).toBeGreaterThan(50);
+  describe('searchProviders', () => {
+    it.each([
+      ['Radiate', '130079', 'Radiate Holdings, LP'],
+      ['WaveDivision', '130079', 'WaveDivision Holdings, LLC'],
+      ['_', '390102', 'SBC_wireless inc'],
+      ['CómCaSt', '130317', 'Comcast Corporation'],
+    ])('matches literal filed name %s', async (nameSearch, hoconum, holdingCompanyName) => {
+      const result = await makeService().searchProviders({ nameSearch }, createMockContext());
+      expect(result).toMatchObject({ matched: 1, providers: [{ hoconum, holdingCompanyName }] });
     });
 
-    it('reads the same window whether or not a name search is given', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
+    it.each(['fronteir', '%', '％', '＿', "Comcast'", ' Comcast '])(
+      'returns no matches for %j',
+      async (nameSearch) => {
+        const result = await makeService().searchProviders({ nameSearch }, createMockContext());
+        expect(result).toEqual({ matched: 0, providers: [] });
+      },
+    );
+
+    it('requires every filter on one filing and keeps national footprints', async () => {
       const service = makeService();
-
-      await service.searchProviders({ nameSearch: 'tele', limit: 50 }, createMockContext());
-      await service.searchProviders({ state: 'WA', limit: 5 }, createMockContext());
-
-      const limits = fetchMock.mock.calls.map((call) =>
-        new URL(call[0] as string).searchParams.get('$limit'),
-      );
-      expect(limits[0]).toBe(limits[1]);
-    });
-
-    it('builds the $where from name, state, and technology filters', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
-
-      await makeService().searchProviders(
-        { nameSearch: "O'Hara", state: 'WA', techCodes: ['50', '60'] },
-        createMockContext(),
-      );
-
-      const where = new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$where');
-      // Apostrophes are doubled so the fragment cannot terminate the literal.
-      expect(where).toBe(
-        "contains(unaccent(upper(holdingcompanyname)),'O''HARA') AND stateabbr='WA' AND techcode IN ('50','60')",
-      );
-    });
-
-    it('folds accents, curly quotes, dashes, and whitespace while keeping wildcards literal and preserving outer space', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
-      for (const nameSearch of [
-        '%',
-        '_',
-        '\uFF05',
-        '\uFF3F',
-        'AT&T',
-        'America Movil',
-        'América Móvil',
-        'Burke\u2019s Garden',
-        'Winston\u2013Salem',
-        "Burke's  Garden",
-        '  Comcast  ',
-        '   ',
-      ]) {
-        await makeService().searchProviders({ nameSearch }, createMockContext());
-      }
-      expect(fetchMock.mock.calls.map(([url]) => new URL(url).searchParams.get('$where'))).toEqual([
-        "contains(unaccent(upper(holdingcompanyname)),'\\%')",
-        "contains(unaccent(upper(holdingcompanyname)),'\\_')",
-        "contains(unaccent(upper(holdingcompanyname)),'\uFF05')",
-        "contains(unaccent(upper(holdingcompanyname)),'\uFF3F')",
-        "contains(unaccent(upper(holdingcompanyname)),'AT&T')",
-        "contains(unaccent(upper(holdingcompanyname)),'AMERICA MOVIL')",
-        "contains(unaccent(upper(holdingcompanyname)),'AMERICA MOVIL')",
-        "contains(unaccent(upper(holdingcompanyname)),'BURKE''S GARDEN')",
-        "contains(unaccent(upper(holdingcompanyname)),'WINSTON-SALEM')",
-        "contains(unaccent(upper(holdingcompanyname)),'BURKE''S GARDEN')",
-        "contains(unaccent(upper(holdingcompanyname)),' COMCAST ')",
-        null,
-      ]);
-    });
-
-    it('applies county and market on the same live row before the raw cap', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
-      await makeService().searchProviders(
-        {
-          countyFips: '28115',
-          market: 'consumer',
-          techCodes: ['50'],
-        },
-        createMockContext(),
-      );
-      const params = new URL(fetchMock.mock.calls[0]?.[0]).searchParams;
-      expect(params.get('$where')).toBe(
-        "techcode IN ('50') AND blockcode >= '28115' AND blockcode < '28116' AND consumer='1'",
-      );
-      expect(Number(params.get('$limit'))).toBeGreaterThan(200);
-    });
-
-    it('omits $where entirely for an unfiltered search', async () => {
-      const fetchMock = vi.fn().mockResolvedValue(jsonResponse('[]'));
-      vi.stubGlobal('fetch', fetchMock);
-
-      const result = await makeService().searchProviders({}, createMockContext());
-
-      expect(new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$where')).toBeNull();
-      expect(result.providers).toEqual([]);
-      expect(result.matched).toBe(0);
-      expect(result.scanTruncated).toBe(false);
-    });
-
-    it('folds a provider’s many window rows into one record, keeping the first name seen', async () => {
-      vi.stubGlobal(
-        'fetch',
-        providerSearchFetch({
-          windowRows: [
-            { hoconum: '130317', holdingcompanyname: 'Comcast Corporation' },
-            // The same hoconum under a second filed name — one record, first name wins.
-            { hoconum: '130317', holdingcompanyname: 'Midcontinent Communications' },
-            // A row with no hoconum carries no provider and is skipped.
-            { holdingcompanyname: 'Orphan row' },
-          ],
-          footprints: { '130317': footprintRows(['CA', 'WA'], ['43', '50']) },
-        }),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'comcast' },
-        createMockContext(),
-      );
-
-      expect(result.matched).toBe(1);
-      expect(result.providers).toEqual([
-        {
-          hoconum: '130317',
-          holdingCompanyName: 'Comcast Corporation',
-          statesServed: ['CA', 'WA'],
-          techCodes: ['43', '50'],
-        },
-      ]);
-    });
-
-    it('reports a provider’s whole footprint, never the subset its window rows carried', async () => {
-      /*
-       * The window rows carry three of Comcast's five technology codes and two
-       * of its 49 states — the shape a 1,000-row window over the block-level
-       * deployment table actually produces. Aggregating them is what understated
-       * the company; the record must come from the footprint group instead.
-       */
-      const windowRows: RawProviderRow[] = [
-        { hoconum: '130317', holdingcompanyname: 'Comcast Corporation' },
-        { hoconum: '130317', holdingcompanyname: 'Comcast Corporation' },
-      ];
-      vi.stubGlobal(
-        'fetch',
-        providerSearchFetch({
-          windowRows,
-          footprints: { '130317': footprintRows(COMCAST_STATES, COMCAST_TECHS) },
-        }),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'Comcast' },
-        createMockContext(),
-      );
-
-      const provider = result.providers[0];
-      expect(provider?.techCodes).toEqual(COMCAST_TECHS);
-      expect(provider?.statesServed).toEqual(COMCAST_STATES);
-      // The window's own view of the same company, which must not be the answer.
-      expect(provider?.techCodes).not.toEqual(['42', '43', '50']);
-      expect(provider?.statesServed).not.toEqual(['CA', 'WA']);
-    });
-
-    it('reports an empty footprint rather than falling back to the window rows', async () => {
-      /*
-       * Pins that the window values are never a fallback: with the footprint
-       * lookup answering with no rows, the record reports nothing rather than
-       * the states and technologies the window happened to expose.
-       */
-      vi.stubGlobal(
-        'fetch',
-        providerSearchFetch({
-          windowRows: [
-            {
-              hoconum: '130317',
-              holdingcompanyname: 'Comcast Corporation',
-              stateabbr: 'WA',
-              techcode: '43',
-            },
-          ],
-          footprints: {},
-        }),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'Comcast' },
-        createMockContext(),
-      );
-
-      expect(result.providers).toEqual([
-        {
-          hoconum: '130317',
-          holdingCompanyName: 'Comcast Corporation',
-          statesServed: [],
-          techCodes: [],
-        },
-      ]);
-    });
-
-    it('resolves each footprint with an indexed point group, never an IN batch', async () => {
-      const fetchMock = providerSearchFetch({
-        windowRows: providerRows(3),
-        footprints: {},
+      const ctx = createMockContext();
+      const filters = { state: 'WV', techCodes: ['50'] };
+      expect((await service.searchProviders(filters, ctx)).matched).toBe(35);
+      const county = { ...filters, countyFips: '54103', nameSearch: 'Frontier' };
+      expect(await service.searchProviders({ ...county, market: 'consumer' }, ctx)).toEqual({
+        matched: 0,
+        providers: [],
       });
-      vi.stubGlobal('fetch', fetchMock);
-
-      await makeService().searchProviders({ nameSearch: 'tele' }, createMockContext());
-
-      const groups = fetchMock.mock.calls
-        .map((call) => new URL(call[0] as string).searchParams)
-        .filter((params) => params.get('$group') !== null);
-      expect(groups).toHaveLength(3);
-      for (const params of groups) {
-        expect(params.get('$group')).toBe('stateabbr,techcode');
-        expect(params.get('$select')).toBe('stateabbr,techcode');
-        // An `IN (…)` list over the same column is what does not complete.
-        expect(params.get('$where')).toMatch(/^hoconum='\d+'$/);
-      }
-      expect(groups.map((params) => params.get('$where'))).toEqual([
-        "hoconum='130002'",
-        "hoconum='130001'",
-        "hoconum='130000'",
-      ]);
-    });
-
-    it('resolves footprints only for the providers the limit returns', async () => {
-      const fetchMock = providerSearchFetch({ windowRows: providerRows(40), footprints: {} });
-      vi.stubGlobal('fetch', fetchMock);
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'tele', limit: 5 },
-        createMockContext(),
-      );
-
-      expect(result.matched).toBe(40);
-      // One window read plus one footprint lookup per returned provider.
-      expect(fetchMock).toHaveBeenCalledTimes(6);
-    });
-
-    it('skips a hoconum that is not digits rather than interpolating it into SoQL', async () => {
-      const fetchMock = providerSearchFetch({
-        windowRows: [{ hoconum: "13' OR '1'='1", holdingcompanyname: 'Malformed upstream row' }],
-        footprints: {},
+      expect(await service.searchProviders({ ...county, market: 'business' }, ctx)).toMatchObject({
+        matched: 1,
+        providers: [{ hoconum: '130258', techCodes: ['10', '11', '12', '50', '70'] }],
       });
-      vi.stubGlobal('fetch', fetchMock);
+      const comcast = await service.searchProviders(
+        { state: 'WA', nameSearch: 'Comcast', techCodes: ['50'] },
+        ctx,
+      );
+      expect(comcast.providers[0]?.statesServed).toEqual(COMCAST_STATES);
+      expect(comcast.providers[0]?.techCodes).toEqual(COMCAST_TECHS);
+    });
 
-      const result = await makeService().searchProviders({}, createMockContext());
+    it('deduplicates before ordering and paging', async () => {
+      const service = makeService();
+      const ctx = createMockContext();
+      expect((await service.searchProviders({}, ctx)).matched).toBe(2371);
+      const page = (offset: number) =>
+        service.searchProviders({ countyFips: '54103', limit: 2, offset }, ctx);
+      expect((await page(0)).providers.map((p) => p.hoconum)).toEqual(['130258', '130317']);
+      expect((await page(2)).providers.map((p) => p.hoconum)).toEqual(['130370', '130403']);
+      expect((await page(16)).providers.map((p) => p.hoconum)).toEqual(['440150']);
+      expect(await page(18)).toEqual({ matched: 17, providers: [] });
+    });
 
-      // The match is still reported; only its footprint lookup is withheld.
-      expect(result.providers).toEqual([
-        {
-          hoconum: "13' OR '1'='1",
-          holdingCompanyName: 'Malformed upstream row',
-          statesServed: [],
-          techCodes: [],
+    it('preserves caller cancellation when the mirror returns without reading', async () => {
+      const controller = new AbortController();
+      const mirror = {
+        searchProviders: async () => {
+          controller.abort();
         },
-      ]);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+      } as unknown as Form477Mirror;
+      await expect(
+        makeService(mirror).searchProviders({}, createMockContext({ signal: controller.signal })),
+      ).rejects.toMatchObject({ name: 'AbortError' });
     });
-
-    it('classifies a footprint deadline as the non-retryable live search timeout', async () => {
-      vi.useFakeTimers();
-      const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-        if (new URL(url).searchParams.get('$group') === null) {
-          return Promise.resolve(
-            jsonResponse(JSON.stringify([{ hoconum: '130317', holdingcompanyname: 'Comcast' }])),
-          );
-        }
-        return new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () =>
-            reject(new DOMException('The operation was aborted.', 'AbortError')),
-          );
-        });
-      });
-      vi.stubGlobal('fetch', fetchMock);
-
-      const pending = makeService()
-        .searchProviders({ nameSearch: 'Comcast' }, createMockContext())
-        .then(
-          () => {
-            throw new Error('expected the footprint lookup to reject');
-          },
-          (error: unknown) => error,
-        );
-      await vi.advanceTimersByTimeAsync(31_000);
-      const error = await pending;
-
-      expect(error).toBeInstanceOf(McpError);
-      expect((error as McpError).code).toBe(JsonRpcErrorCode.Timeout);
-      expect((error as McpError).data).toMatchObject({
-        reason: 'live_search_timeout',
-        retryable: false,
-      });
-      // A single attempt — the retry amplification issue #14 removed.
-      const groupCalls = fetchMock.mock.calls.filter(
-        ([url]) => new URL(String(url)).searchParams.get('$group') !== null,
-      );
-      expect(groupCalls).toHaveLength(1);
-    });
-
-    it('reports scanTruncated when the window fills', async () => {
-      vi.stubGlobal(
-        'fetch',
-        windowFetch((limit) => providerRows(limit)),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'tele', limit: 10 },
-        createMockContext(),
-      );
-
-      expect(result.scanTruncated).toBe(true);
-      expect(result.scanRowCap).toBeGreaterThan(0);
-      // The window bounds the scan, never the caller's page.
-      expect(result.providers).toHaveLength(10);
-      expect(result.matched).toBe(result.scanRowCap);
-    });
-
-    it('reports a short read as a complete scan', async () => {
-      vi.stubGlobal(
-        'fetch',
-        windowFetch(() => providerRows(3)),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'tele', limit: 10 },
-        createMockContext(),
-      );
-
-      expect(result.scanTruncated).toBe(false);
-      expect(result.matched).toBe(3);
-      expect(result.providers).toHaveLength(3);
-    });
-
-    it('counts every distinct match before trimming the returned list to the limit', async () => {
-      vi.stubGlobal(
-        'fetch',
-        windowFetch(() => providerRows(40)),
-      );
-
-      const result = await makeService().searchProviders(
-        { nameSearch: 'tele', limit: 5 },
-        createMockContext(),
-      );
-
-      expect(result.matched).toBe(40);
-      expect(result.providers).toHaveLength(5);
-      expect(result.scanTruncated).toBe(false);
-    });
-
     it('uses a fixed mirror page size independent of the caller limit and reports completeness', async () => {
       const mirror = {
         searchProviders: (options: { rowLimit: number }) =>
@@ -1095,7 +791,6 @@ describe('OpenDataService', () => {
 
       expect(fetchMock).not.toHaveBeenCalled();
       expect(result.matched).toBe(2000);
-      expect(result.scanTruncated).toBe(false);
       expect(result.providers).toHaveLength(20);
     });
 
@@ -1111,7 +806,7 @@ describe('OpenDataService', () => {
         createMockContext(),
       );
 
-      expect(result.scanTruncated).toBe(false);
+      expect(result).not.toHaveProperty('scanTruncated');
       expect(result.matched).toBe(2);
     });
 
@@ -1134,33 +829,42 @@ describe('OpenDataService', () => {
       expect(result.providers[0]?.techCodes).toEqual(COMCAST_TECHS);
     });
 
-    it('resolves footprints live when the mirror serves the search but declines them', async () => {
+    it.each(['absent', 'empty'])('fills an %s mirror footprint', async (mode) => {
       const mirror = {
-        searchProviders: () => Promise.resolve(providerRows(1)),
-        // The coverage gate declines — undefined means serve this read live.
-        providerFootprints: () => Promise.resolve(undefined),
+        searchProviders: async () => [NAME_ROW],
+        providerFootprints: async () =>
+          mode === 'empty' ? new Map([['130317', { states: [], techs: [] }]]) : new Map(),
       } as unknown as Form477Mirror;
-      const fetchMock = providerSearchFetch({
-        windowRows: [],
-        footprints: { '130000': footprintRows(['OR', 'WA'], ['50']) },
-      });
-      vi.stubGlobal('fetch', fetchMock);
-
       const result = await makeService(mirror).searchProviders(
-        { nameSearch: 'tele', limit: 20 },
+        { countyFips: '53033', nameSearch: 'Comcast' },
         createMockContext(),
       );
+      expect(result.providers[0]?.statesServed).toEqual(COMCAST_STATES);
+      expect(result.providers[0]?.techCodes).toEqual(COMCAST_TECHS);
+    });
 
-      // Only the footprint group went live; the search itself still came from the mirror.
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(new URL(fetchMock.mock.calls[0]?.[0] as string).searchParams.get('$group')).toBe(
-        'stateabbr,techcode',
-      );
-      expect(result.providers[0]?.statesServed).toEqual(['OR', 'WA']);
-      expect(result.providers[0]?.techCodes).toEqual(['50']);
+    it.each(['declines', 'fails'])('uses the index when a mirror read %s', async (mode) => {
+      const fallback = async () => {
+        if (mode === 'fails') throw new Error('Unavailable');
+        return;
+      };
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      for (const searchProviders of [fallback, async () => [NAME_ROW]]) {
+        const mirror = {
+          searchProviders,
+          providerFootprints: fallback,
+        } as unknown as Form477Mirror;
+        const result = await makeService(mirror).searchProviders(
+          { nameSearch: 'Comcast' },
+          createMockContext(),
+        );
+        expect(result.providers[0]?.statesServed).toEqual(COMCAST_STATES);
+        expect(result.providers[0]?.techCodes).toEqual(COMCAST_TECHS);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
-
   describe('listProviders directory page', () => {
     it('pages the provider summary table by offset and reads the total alongside it', async () => {
       const fetchMock = directoryFetch({ total: 2223, hoconums: ['130196', '130199'] });
@@ -1212,74 +916,41 @@ describe('OpenDataService', () => {
   });
 
   describe('getProviderNames', () => {
-    it('resolves each hoconum with an indexed point query — no GROUP BY', async () => {
-      const fetchMock = nameFetch({ '130317': 'Comcast Corporation', '130152': 'Brazoria' });
-      vi.stubGlobal('fetch', fetchMock);
-
-      const names = await makeService().getProviderNames(['130317', '130152'], createMockContext());
-
-      expect(names.get('130317')).toBe('Comcast Corporation');
-      expect(names.get('130152')).toBe('Brazoria');
-      for (const call of fetchMock.mock.calls) {
-        const url = new URL(call[0] as string);
-        expect(url.pathname).toContain('jdr4-3q4p');
-        expect(url.searchParams.get('$group')).toBeNull();
-        expect(url.searchParams.get('$limit')).toBe('1');
-        expect(url.searchParams.get('$where')).toMatch(/^hoconum='\d+'$/);
-      }
-    });
-
-    it('leaves a hoconum with no deployment row out of the map', async () => {
-      vi.stubGlobal('fetch', nameFetch({ '130317': 'Comcast Corporation' }));
-
-      const names = await makeService().getProviderNames(['130317', '999999'], createMockContext());
-
-      expect(names.has('999999')).toBe(false);
-      expect(names.size).toBe(1);
-    });
-
-    it('keeps resolved names and distinguishes unavailable hoconums from unmatched ones', async () => {
-      const fetchMock = vi.fn((url: string) => {
-        const where = new URL(url).searchParams.get('$where') ?? '';
-        if (where.includes('130152')) {
-          return Promise.resolve(new Response('bad request', { status: 400 }));
-        }
-        if (where.includes('999999')) return Promise.resolve(Response.json([]));
-        return Promise.resolve(
-          jsonResponse('[{"hoconum":"130317","holdingcompanyname":"Comcast"}]'),
-        );
-      });
-      vi.stubGlobal('fetch', fetchMock);
-
+    it('distinguishes unmatched numbers from unavailable names', async () => {
       const unavailableIds = new Set<string>();
-      const names = await makeService().getProviderNames(
-        ['130317', '130152', '999999'],
-        createMockContext(),
-        unavailableIds,
+      const service = makeService();
+      const ids = ['130317', '130152', '999999', "1'; DROP--"];
+      const names = await service.getProviderNames(ids, createMockContext(), unavailableIds);
+      expect(names).toEqual(
+        new Map([
+          ['130317', 'Comcast Corporation'],
+          ['130152', 'Brazoria Telephone Company'],
+        ]),
       );
-
-      expect(names.get('130317')).toBe('Comcast');
-      expect(names.has('130152')).toBe(false);
-      expect(names.has('999999')).toBe(false);
-      expect([...unavailableIds]).toEqual(['130152']);
+      expect(unavailableIds.size).toBe(0);
+      const spy = vi.spyOn(providerIndex, 'getProviderIndex').mockImplementationOnce(() => {
+        throw new Error('Missing asset');
+      });
+      try {
+        expect(await service.getProviderNames(ids, createMockContext(), unavailableIds)).toEqual(
+          new Map(),
+        );
+        expect([...unavailableIds]).toEqual(ids);
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('propagates cancellation during a name read', async () => {
       const controller = new AbortController();
       const error = new DOMException('Cancelled by caller', 'AbortError');
-      const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
-        controller.abort(error);
-        init?.signal?.throwIfAborted();
-        return Response.json([]);
-      });
-      vi.stubGlobal('fetch', fetchMock);
       const pending = makeService().getProviderNames(
         ['130317'],
         createMockContext({ signal: controller.signal }),
       );
+      controller.abort(error);
       await expect(pending).rejects.toBe(error);
     });
-
     it('issues no request for an empty list', async () => {
       const fetchMock = vi.fn();
       vi.stubGlobal('fetch', fetchMock);
@@ -1289,21 +960,7 @@ describe('OpenDataService', () => {
       );
       expect(fetchMock).not.toHaveBeenCalled();
     });
-
-    it('skips a non-numeric hoconum rather than interpolating it into SoQL', async () => {
-      const fetchMock = nameFetch({ '130317': 'Comcast Corporation' });
-      vi.stubGlobal('fetch', fetchMock);
-
-      const names = await makeService().getProviderNames(
-        ['130317', "1'; DROP--"],
-        createMockContext(),
-      );
-
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(names.size).toBe(1);
-    });
   });
-
   describe('getAreaStatsByType raw scan', () => {
     it('discloses missing 2018 titles and surfaces required membership lookup failure', async () => {
       const options = {
@@ -1955,37 +1612,6 @@ describe('OpenDataService', () => {
   describe('timeout classification', () => {
     beforeEach(() => {
       vi.useFakeTimers();
-    });
-
-    it('fails the live provider search once on deadline — no retry amplification', async () => {
-      const fetchMock = abortingFetch();
-      vi.stubGlobal('fetch', fetchMock);
-
-      const pending = makeService()
-        .searchProviders({ nameSearch: 'communications' }, createMockContext())
-        .then(
-          () => {
-            throw new Error('expected searchProviders to reject');
-          },
-          (error: unknown) => error,
-        );
-
-      // First deadline fires at 30s; run far past it to prove no further attempts.
-      await vi.advanceTimersByTimeAsync(180_000);
-      const error = await pending;
-
-      expect(error).toBeInstanceOf(McpError);
-      const mcpError = error as McpError;
-      expect(mcpError.code).toBe(JsonRpcErrorCode.Timeout);
-      expect(mcpError.data?.retryable).toBe(false);
-      expect(mcpError.data?.reason).toBe('live_search_timeout');
-      const recovery = mcpError.data?.recovery as { hint: string } | undefined;
-      expect(recovery?.hint).toContain('FCC_MIRROR_ENABLED');
-      // Narrowing the input does not decide whether this query completes, so the
-      // hint no longer tells the caller to add a state filter (issue #18).
-      expect(recovery?.hint).not.toContain('state filter');
-      // The whole point of issue #14: exactly one upstream attempt.
-      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('fails the provider summary once on deadline — one attempt per query', async () => {

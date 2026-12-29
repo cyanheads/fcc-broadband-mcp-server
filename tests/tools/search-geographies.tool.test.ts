@@ -5,11 +5,11 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCoverageSummaryTool } from '@/mcp-server/tools/definitions/get-coverage-summary.tool.js';
 import { searchGeographiesTool } from '@/mcp-server/tools/definitions/search-geographies.tool.js';
 import { initOpenDataService } from '@/services/open-data/open-data-service.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const rows = [
   { type: 'place', geoid: '5613222', name: 'Casper Mountain, WY' },

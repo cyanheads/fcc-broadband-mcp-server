@@ -20,6 +20,11 @@
 /.vitest/
 /node_modules/.vitest-cache/
 /logs/
+/data/
+*.parquet
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
 /.cache/
 /.github/
 /.vscode/

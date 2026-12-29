@@ -4,15 +4,17 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { getBdcApiService } from '@/services/bdc-api/bdc-api-service.js';
 import { BDC_DATA_TYPES } from '@/services/bdc-api/types.js';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import { AREA_TABLE_BY_DATE } from '@/services/open-data/area-filing-periods.js';
 
 export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
   title: 'List Filing Periods',
   description:
-    'Lists Form 477 filing periods (June 2015 to June 2021) with historical Area Table, fcc_search_geographies, and fcc_get_provider availability, plus BDC as-of dates from the authenticated API (June 2022 onward, requires credentials). When hasBdcCredentials is true, call this before fcc_list_downloads to find valid as_of_date and data_type pairs. June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
+    'Lists Form 477 filing periods (June 2015 to June 2021) with historical Area Table, fcc_search_geographies, fcc_search_availability, and fcc_get_provider availability, plus BDC as-of dates from the authenticated API (June 2022 onward, requires credentials). When hasBdcCredentials is true, call this before fcc_list_downloads to find valid as_of_date and data_type pairs. June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -49,7 +51,7 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
               .boolean()
               .optional()
               .describe(
-                'Whether the Form 477 filing date is accepted by the three Area Table tools, fcc_search_geographies, and fcc_get_provider. Omitted for BDC dates.',
+                'Whether the Form 477 filing date is accepted by the three Area Table tools, fcc_search_geographies, fcc_search_availability, and fcc_get_provider. Omitted for BDC dates.',
               ),
           })
           .describe('A filing period entry.'),
@@ -71,13 +73,26 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
       ),
   }),
 
+  errors: [
+    {
+      reason: 'fcc_bdc_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC BDC reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC BDC is available.',
+    },
+  ],
+
   async handler(input, ctx) {
     ctx.log.info('fcc_list_filing_periods', { includeBdc: input.include_bdc });
     const service = getBdcApiService();
     const config = getServerConfig();
     const hasBdcCredentials = !!(config.bdcUsername && config.bdcHashValue);
 
-    const periods = await service.listFilingPeriods({ includeBdc: input.include_bdc }, ctx);
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail('fcc_bdc_timeout', 'FCC BDC reads exceeded their shared 48 second deadline.'),
+    );
+    const periods = await service.listFilingPeriods({ includeBdc: input.include_bdc }, requestCtx);
 
     const form477Periods = periods.filter((p) => p.source === 'form477');
     const bdcPeriods = periods.filter((p) => p.source === 'bdc');
@@ -101,12 +116,7 @@ export const listFilingPeriodsTool = tool('fcc_list_filing_periods', {
       form477Count: form477Periods.length,
       bdcCount: bdcPeriods.length,
       hasBdcCredentials,
-      dataNote:
-        'Form 477 periods with areaCoverageAvailable set to true (Yes in the Area Coverage column) can be queried without credentials across the three Area Table tools, fcc_search_geographies, and fcc_get_provider. ' +
-        (hasBdcCredentials
-          ? 'BDC data is available here as bulk downloads only. Use fcc_list_downloads to get the file manifest for the desired date and data type, then analyze the downloaded records separately. '
-          : 'BDC bulk downloads are unavailable in this deployment. ') +
-        'June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022.',
+      dataNote: `Form 477 periods with areaCoverageAvailable set to true (Yes in the Area Coverage column) can be queried without credentials across the three Area Table tools, fcc_search_geographies, fcc_search_availability, and fcc_get_provider. June 2021 is the latest Form 477 snapshot served here. FCC collected later Form 477 filings, including June 2022. For fixed BDC location counts use fcc_get_current_availability when listed. ${hasBdcCredentials ? 'The authenticated BDC API here covers bulk downloads only. Use fcc_list_downloads for the date and data type, then analyze the files separately.' : 'BDC bulk downloads are unavailable in this deployment.'}`,
     };
   },
 

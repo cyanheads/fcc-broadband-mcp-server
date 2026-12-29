@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareAreasTool } from '@/mcp-server/tools/definitions/compare-areas.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockGetAreaStatsBatch = vi.fn();
 const mockGetGeographyNames = vi.fn();

@@ -3,8 +3,9 @@
  * @module tests/tools/bdc-deployment.test
  */
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { createInMemoryStorage, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createInMemoryStorage } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it, vi } from 'vitest';
+import { runToolContract } from './run-tool-contract.js';
 
 afterEach(() => {
   vi.unstubAllEnvs();

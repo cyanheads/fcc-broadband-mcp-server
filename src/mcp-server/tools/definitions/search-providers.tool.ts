@@ -13,19 +13,12 @@ import { blankAsUnset } from '../blank-as-unset.js';
 import { pageLimit } from '../page-limit.js';
 
 const TOOL_NAME = 'fcc_search_providers';
-// Live pages resolve one national footprint per returned company within a shared 30 s deadline.
 const page = pageLimit(TOOL_NAME, 200, 50);
 
 export const searchProvidersTool = tool(TOOL_NAME, {
   title: 'Search Broadband Providers',
   description:
-    'Searches for ISPs by holding company name, state, county, technology and consumer or business market. ' +
-    'Returns a deduplicated list of matching providers with hoconum identifiers for follow-up calls to fcc_get_provider. ' +
-    'Answers "which ISPs serve Washington with fiber?" and "find all Comcast entities." ' +
-    'A county match means the provider filed at least one matching block in the county. ' +
-    'Against the live FCC API the search reads a bounded window of deployment rows to find which holding companies match, so when scanTruncated comes back true the providers are a sample of the matches rather than every one of them and no true match count is available; a narrower filter raises the share of matches the sample surfaces but cannot make it complete, and only a deployment running the local Form 477 mirror returns every match. ' +
-    'The sample is of which companies come back — every company that does carries its complete national footprint, since statesServed and techCodes are resolved per company rather than read off the window, at the cost of one lookup per provider returned. ' +
-    'Data is from FCC Form 477 (as of June 2021). Follow nextOffset with the same filters until it is absent.',
+    'Search June 2021 FCC Form 477 filings for ISPs by holding company name, state, county, technology and market. All filters must match one filing. A county match means at least one matching block in the county. Results include each matching company once, its national footprint and its hoconum for fcc_get_provider. Follow nextOffset with the same filters until absent. For current BDC availability, use fcc_get_current_availability when listed with 2020 Census GEOIDs.',
   annotations: { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
 
   input: z.object({
@@ -64,9 +57,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
       .int()
       .min(0)
       .default(0)
-      .describe(
-        'Number of sorted distinct providers to skip. Live continuation covers the sampled set only; samples may differ between calls.',
-      ),
+      .describe('Number of distinct providers to skip in ascending hoconum order.'),
     limit: page.input,
   }),
 
@@ -93,33 +84,26 @@ export const searchProvidersTool = tool(TOOL_NAME, {
             statesServed: z
               .array(z.string().describe('State abbreviation (e.g., "WA").'))
               .describe(
-                'Every state, district, and territory this holding company filed deployments in nationally — its complete footprint, resolved per company. Not narrowed by the state filter, and complete even when the provider list is a sample.',
+                'Every state, district and territory in the company’s complete footprint. Not narrowed by the state filter.',
               ),
             techCodes: z
               .array(z.string().describe('FCC technology code (e.g., "50" = fiber).'))
               .describe(
-                'Every technology code this holding company deployed nationally — its complete set, resolved per company. Not narrowed by tech_filter, and complete even when the provider list is a sample. Drawn from block-level deployment filings, so it can exceed the technologies fcc_get_provider reports, which counts only those with reported covered population.',
+                'Every technology deployed nationally. Not narrowed by tech_filter. May include technologies absent from fcc_get_provider, which counts only those with reported covered population.',
               ),
           })
           .describe('A deduplicated ISP holding company entry.'),
       )
       .describe('Matching providers, deduplicated by holding company.'),
-    totalFound: z
-      .number()
-      .describe(
-        'Providers in this response. Not the number matching the query — that is totalCount, and it is only knowable when the scan read every matching row.',
-      ),
+    totalFound: z.number().describe('Providers in this response. See totalCount for all matches.'),
     dataVintage: z.string().describe('Data vintage — Form 477 data as of June 2021.'),
   }),
 
-  // Agent-facing success-path context: sample and truncation disclosure, applied filter echo, and empty-result notice.
   enrichment: {
     totalCount: z
       .number()
       .optional()
-      .describe(
-        'Distinct providers matching the query, before the limit. Present only when the scan read every matching row — absent when scanTruncated is true, because the true match count is then unknown.',
-      ),
+      .describe('Distinct providers matching the query before offset and limit.'),
     truncated: z
       .boolean()
       .optional()
@@ -128,18 +112,8 @@ export const searchProvidersTool = tool(TOOL_NAME, {
       ),
     shown: z.number().optional().describe('Number of providers returned. Present when capped.'),
     cap: z.number().optional().describe('The limit that was applied. Present when capped.'),
-    scanTruncated: z
-      .boolean()
-      .optional()
-      .describe(
-        'True when the upstream row scan stopped at its ceiling before reaching the end of the matching data, so the providers returned are a sample of the matches rather than the complete set. Bounds which companies came back, not what each one reports — statesServed and techCodes are resolved per company and stay complete. Absent when the scan read every matching row.',
-      ),
-    scanRowCap: z
-      .number()
-      .optional()
-      .describe(
-        'Raw upstream row ceiling that bound the scan. Present only when scanTruncated is true.',
-      ),
+    scanTruncated: z.boolean().optional().describe('Legacy field. Omitted for complete searches.'),
+    scanRowCap: z.number().optional().describe('Legacy field. Omitted for complete searches.'),
     appliedFilters: z
       .object({
         nameSearch: z
@@ -164,28 +138,13 @@ export const searchProvidersTool = tool(TOOL_NAME, {
     notice: z
       .string()
       .optional()
-      .describe(
-        'Page-size adjustment, continuation guidance, live sample disclosure, or guidance when nothing matched. Absent when none applies.',
-      ),
+      .describe('Page-size adjustment, continuation, county coverage or no-match guidance.'),
   },
 
-  /*
-   * `format()` renders the domain output only — the framework mirrors this
-   * block's fields into `content[]` afterwards, and that trailer is the sole
-   * path by which a `content[]`-only client learns the provider list was capped
-   * or that the upstream scan returned a sample. Left unconfigured each field
-   * renders under its raw declared key (`**scanRowCap:** 1000`), which reads
-   * as debug output next to the prose notice.
-   */
   enrichmentTrailer: {
     truncated: { label: 'List truncated' },
     shown: { label: 'Providers shown' },
     cap: { label: 'Limit applied' },
-    scanTruncated: { label: 'Upstream scan truncated' },
-    scanRowCap: {
-      // Only rendered when populated, which happens only alongside scanTruncated.
-      render: (rowCap) => `**Scan row ceiling:** ${Number(rowCap).toLocaleString()}`,
-    },
     appliedFilters: {
       render: (filters) => {
         const lines: string[] = [];
@@ -219,15 +178,6 @@ export const searchProvidersTool = tool(TOOL_NAME, {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The county FIPS prefix does not match the given state.',
       recovery: 'Omit state or select the state matching the county FIPS prefix.',
-    },
-    {
-      reason: 'live_search_timeout',
-      code: JsonRpcErrorCode.Timeout,
-      retryable: false,
-      thrownBy: 'service',
-      when: 'A live FCC Open Data provider search exceeded its 30-second budget, on either the bounded windowed read or one of the per-provider footprint lookups; both are shapes that answer in seconds or not at all, so a retry reaches the same result.',
-      recovery:
-        'FCC Open Data is not serving this search right now; try again later. Operators can enable the local Form 477 mirror (FCC_MIRROR_ENABLED=true) to search holding-company names locally.',
     },
   ],
 
@@ -271,7 +221,6 @@ export const searchProvidersTool = tool(TOOL_NAME, {
     ctx.log.info('fcc_search_providers succeeded', {
       count: providers.length,
       matched: search.matched,
-      scanTruncated: search.scanTruncated,
     });
 
     const appliedFilters = {
@@ -281,16 +230,8 @@ export const searchProvidersTool = tool(TOOL_NAME, {
       ...(input.market && { market: input.market }),
       ...(input.tech_filter?.length && { techFilter: input.tech_filter }),
     };
-    ctx.enrich({
-      appliedFilters,
-      ...(search.scanTruncated && { scanTruncated: true, scanRowCap: search.scanRowCap }),
-    });
-    // A count taken from a partial scan is not the match count, so only a scan
-    // that reached the end of the match reports one.
-    if (!search.scanTruncated) {
-      ctx.enrich.total(search.matched);
-    }
-
+    ctx.enrich({ appliedFilters });
+    ctx.enrich.total(search.matched);
     /*
      * Every notice source lands in the single `notice` field (ctx.enrich.truncated
      * routes through it too, last-wins), so compose one string and emit it once.
@@ -309,14 +250,6 @@ export const searchProvidersTool = tool(TOOL_NAME, {
     if (listTruncated) {
       notices.push(
         `Showing ${providers.length} of the ${search.matched} providers this search found. Continue with offset=${nextOffset} and the same filters.`,
-      );
-    }
-    if (search.scanTruncated) {
-      notices.push(
-        'Continuation covers only this sampled match set; the upstream sample may differ between calls.',
-      );
-      notices.push(
-        `This list of providers is a sample, not the complete set: the search read the first ${search.scanRowCap.toLocaleString()} matching FCC deployment rows to see which holding companies matched, so companies whose rows fall outside that window are missing and the true match count is unknown. FCC deployment data is per census block, so a match of almost any size fills that window and no filter combination makes this result complete — a narrower name, state, or technology filter draws the window from a smaller pool and so surfaces a larger share of the matches, but only the local Form 477 mirror (FCC_MIRROR_ENABLED=true) searches every holding-company name and returns every match. What is missing is companies, not detail: each provider listed above carries its complete national states and technologies, looked up per company rather than read off that window.`,
       );
     }
     if (providers.length === 0 && search.matched > 0) {
@@ -349,7 +282,7 @@ export const searchProvidersTool = tool(TOOL_NAME, {
                 ? `Every filter has to hold on one deployment filing together, and a holding company can file some technologies or states under an acquired brand name rather than the one searched — so search name="${nameSearch}" alone and read statesServed and techCodes off the result, which cover the whole company.`
                 : 'Try a shorter name fragment or remove filters.'
             }`
-          : 'No providers matched. FCC Open Data returned no deployment rows for an unfiltered search.',
+          : 'No providers matched. The search returned no deployment rows.',
       );
     }
     const notice = notices.join(' ');

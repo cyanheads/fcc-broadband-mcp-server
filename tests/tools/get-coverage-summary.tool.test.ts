@@ -6,9 +6,10 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCoverageSummaryTool } from '@/mcp-server/tools/definitions/get-coverage-summary.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockGetAreaSegments = vi.fn();
 const mockGetGeographyName = vi.fn();
@@ -36,6 +37,12 @@ const MOCK_SEGMENT = {
 };
 
 describe('getCoverageSummaryTool', () => {
+  it('directs callers to 2020 GEOIDs for BDC location counts only when the tool is listed', () => {
+    expect(getCoverageSummaryTool.description).toContain(
+      'fcc_get_current_availability with 2020 GEOIDs when that tool is listed',
+    );
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();

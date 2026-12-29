@@ -3,6 +3,8 @@
  * @module mcp-server/tools/definitions/search-geographies.tool
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fccDeadline } from '@/services/fcc-deadline.js';
 import {
   areaFilingDateInput,
   LATEST_AREA_FILING_DATE,
@@ -74,8 +76,23 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
       .optional()
       .describe('Page-size adjustment, empty-page guidance, or how to continue.'),
   },
+  errors: [
+    {
+      reason: 'fcc_open_data_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      retryable: true,
+      when: 'Required FCC Open Data reads exceed the shared 48 second deadline.',
+      recovery: 'Retry the request later when FCC Open Data is available.',
+    },
+  ],
   async handler(input, ctx) {
     const { limit, notice } = page.apply(input.limit, ctx);
+    using requestCtx = fccDeadline(ctx, () =>
+      ctx.fail(
+        'fcc_open_data_timeout',
+        'FCC Open Data reads exceeded their shared 48 second deadline.',
+      ),
+    );
     const result = await getOpenDataService().searchGeographies(
       {
         ...(input.as_of_date !== LATEST_AREA_FILING_DATE && { asOfDate: input.as_of_date }),
@@ -84,7 +101,7 @@ export const searchGeographiesTool = tool(TOOL_NAME, {
         limit,
         offset: input.offset,
       },
-      ctx,
+      requestCtx,
     );
     if (result.geographies.length === 0) {
       const guidance =

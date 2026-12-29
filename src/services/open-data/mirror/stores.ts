@@ -338,8 +338,11 @@ export async function pendingCoverageRepairs(deployment: MirrorStore): Promise<S
 export async function providerAliasesReady(stores: Form477Stores): Promise<boolean> {
   const handle = await stores.providerDim.raw();
   return (
-    handle.prepare<{ complete: number }>('SELECT complete FROM provider_alias_repair').get()
-      ?.complete === 1
+    handle
+      .prepare<{ complete: number }>(
+        'SELECT complete FROM provider_alias_repair WHERE EXISTS (SELECT 1 FROM provider_dim)',
+      )
+      .get()?.complete === 1
   );
 }
 

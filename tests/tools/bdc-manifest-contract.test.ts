@@ -4,11 +4,11 @@
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listDownloadsTool } from '@/mcp-server/tools/definitions/list-downloads.tool.js';
 import { listFilingPeriodsTool } from '@/mcp-server/tools/definitions/list-filing-periods.tool.js';
 import { initBdcApiService } from '@/services/bdc-api/bdc-api-service.js';
+import { runToolContract } from './run-tool-contract.js';
 
 // Reduced wire examples from FCC BDC Public Data API §§3.1–3.4.
 const dates = [

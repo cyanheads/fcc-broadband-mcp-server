@@ -41,7 +41,7 @@ it('reports state coverage, provider-dimension rows and integrity before and aft
     expect(partial).toContain('Covered states (1/56): 53=WA');
     expect(partial).toContain('Full-corpus marker: absent');
     expect(partial).toContain(
-      'Provider queries and areas without a state prefix use FCC Open Data until full coverage.',
+      'Provider searches use the bundled index. Provider profiles and areas without a state prefix use FCC Open Data until full coverage.',
     );
     expect(partial).toMatch(/providerDim\s+status=derived\s+rows=\s*1 integrity=ok/);
     expect(partial).toContain('Earlier Area Tables and geography names use FCC Open Data.');

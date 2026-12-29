@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProviderTool } from '@/mcp-server/tools/definitions/get-provider.tool.js';
+import { runToolContract } from './run-tool-contract.js';
 
 const mockGetProviderSummary = vi.fn();
 
@@ -361,7 +362,7 @@ describe('getProviderTool', () => {
     expect(wire.structuredContent).toMatchObject({
       dataVintage: '2017-06-30',
       vintageNotice: expect.stringContaining('Provider Table series'),
-      notice: expect.stringContaining('June 2021 blocks only'),
+      notice: expect.stringContaining('fcc_search_availability with as_of_date=2017-06-30'),
     });
     expect(String(Reflect.get(wire.structuredContent!, 'vintageNotice'))).not.toContain(
       'Area Table',
@@ -369,7 +370,7 @@ describe('getProviderTool', () => {
     const rendered = JSON.stringify(wire.content);
     expect(rendered).toContain('Provider Table series');
     expect(rendered).not.toContain('Area Table');
-    expect(rendered).toContain('June 2021 blocks only');
+    expect(rendered).toContain('fcc_search_availability with as_of_date=2017-06-30');
   });
 
   it('omits vintageNotice for 2020-12-31 and 2021-06-30 and includes provider-scoped vintageNotice for earlier dates', async () => {

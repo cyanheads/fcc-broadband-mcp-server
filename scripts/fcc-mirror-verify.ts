@@ -62,8 +62,8 @@ export async function verifyMirror(
     full
       ? aliasesReady && uploadReady
         ? 'The mirror covers June 2021 block, area and provider data nationwide.'
-        : 'The mirror covers June 2021 block and area data nationwide. Provider queries for pending data use FCC Open Data.'
-      : 'The mirror covers June 2021 block and area data in the listed states. Provider queries and areas without a state prefix use FCC Open Data until full coverage.',
+        : 'The mirror covers June 2021 block and area data nationwide. Provider searches use the bundled index when needed. Pending profile data uses FCC Open Data.'
+      : 'The mirror covers June 2021 block and area data in the listed states. Provider searches use the bundled index. Provider profiles and areas without a state prefix use FCC Open Data until full coverage.',
   );
   writeLine('Earlier Area Tables and geography names use FCC Open Data.');
   return ok && (!full || (aliasesReady && uploadReady));
