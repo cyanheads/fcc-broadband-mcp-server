@@ -386,7 +386,7 @@ it.each(['stall', 'no-block'] as const)(
     vi.stubGlobal(
       'fetch',
       vi.fn<typeof fetch>(async (url, init) => {
-        if (String(url).includes('geocoding.geo.census.gov/'))
+        if (new URL(String(url)).hostname === 'geocoding.geo.census.gov')
           return Response.json({ result: { addressMatches: [match] } });
         if (mode === 'no-block') return Response.json({ Block: {} });
         return await new Promise<Response>((_, reject) =>
